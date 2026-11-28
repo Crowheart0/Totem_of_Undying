@@ -125,8 +125,8 @@ class RandomMacroAgent(MacroAgent):
 class DaytimeScript(MacroAgent):
     """作业基线 2：sun > 0.5 时转向+挥击直到有原木；合成木板、木棍、工作台；然后蹲下。
 
-    循环动作：集中挥击 12 拍（72 攻击刻，徒手砍断一根原木约需 60 刻）→ 右转 15°；
-    扫约 120° 没砍到新原木就跳走 10 拍（约 16 格，可上一格台阶）换位置再扫。
+    循环动作：3 拍集中挥击（144 攻击刻 > 徒手砍断原木所需约 60 刻）→ 右转 15°；
+    扫约 90° 没砍到新原木就跳走 8 拍（约 13 格，可上一格台阶）换位置再扫。
     拿到 2 根原木后依次合成木板、木棍、工作台，之后一直蹲下。不进食、不打怪、不挖洞。
     """
 
@@ -150,16 +150,16 @@ class DaytimeScript(MacroAgent):
                     return "turn_right_big"   # 被地形挡住：转 60° 绕行
                 return "forward_jump"         # 边走边跳，能上一格台阶
             self.steps_since_log += 1
-            step = self.turns % 14
+            step = self.turns % 4
             self.turns += 1
-            if step == 12:
-                return "turn_right"   # 每 13 拍转 15°，缓慢扫一圈
-            if self.steps_since_log >= 110:
-                # 扫了约 120°（8 次爆点）没砍到：跳走 10 拍（约 16 格）换位置再扫
+            if step == 3:
+                return "turn_right"   # 每 4 拍转 15°（3 拍集中挥击 = 144 攻击刻）
+            if self.steps_since_log >= 24:
+                # 扫约 90°（6 次爆点 ≈ 1000 刻）没砍到：跳走 8 拍（约 13 格）换位置再扫
                 self.steps_since_log = 0
-                self.walk_left = 10
+                self.walk_left = 8
                 return "forward_jump"
-            return "chop"             # 连续 12 拍集中挥击
+            return "chop"             # 集中挥击：144 攻击刻 > 徒手砍断原木的约 60 刻
         if state["log"] >= 1 and state["planks"] < 6:
             return "craft_planks"     # 每次把 1 根原木合成 4 块木板
         if state["planks"] >= 2 and state["stick"] < 4:
