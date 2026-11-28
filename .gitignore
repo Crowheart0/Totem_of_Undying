@@ -8,3 +8,5 @@ results/
 .pytest_cache/
 .mypy_cache/
 release/
+runs/
+weights/

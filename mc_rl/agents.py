@@ -123,11 +123,29 @@ class RandomMacroAgent(MacroAgent):
 
 
 class DaytimeScript(MacroAgent):
-    """作业基线 2：sun > 0.5 时转向并挥击直到有原木；合成木板、木棍、工作台；然后蹲下。"""
+    """作业基线 2：sun > 0.5 时转向+挥击直到有原木；合成木板、木棍、工作台；然后蹲下。
+
+    循环动作：挥击、挥击、右转 15°、前进（前进用来靠近视野外的树）；拿到 2 根原木后
+    依次合成木板、木棍、工作台，之后一直蹲下。不进食、不打怪、不挖洞。
+    """
 
     def __init__(self, task="survive_day"):
         super().__init__(task)
         self.turns = 0
 
     def choose(self, observation, state):
-        raise NotImplementedError("TODO(学生)：白天脚本：sun>0.5 时转向+挥击直到有原木；合成木板、木棍、工作台；然后蹲下（不进食、不打怪、不挖洞）")
+        # 工作台要 4 木板、木棍要 2 木板，共 6 木板 = 2 根原木，所以凑 2 根再开始合成。
+        if state["sun"] > 0.5 and state["log"] < 2:
+            self.turns += 1
+            if self.turns % 4 == 3:
+                return "forward"      # 靠近视野外的树
+            if self.turns % 4 == 2:
+                return "turn_right"   # 每次 15°，缓慢扫一圈
+            return "chop"             # 挥击砍树
+        if state["log"] >= 1 and state["planks"] < 6:
+            return "craft_planks"     # 每次把 1 根原木合成 4 块木板
+        if state["planks"] >= 2 and state["stick"] < 4:
+            return "craft_stick"
+        if state["planks"] >= 4 and state["crafting_table"] < 1:
+            return "craft_table"
+        return "sneak"                # 合成完工作台后蹲下；夜里也只蹲下（不进食、不打怪、不挖洞）

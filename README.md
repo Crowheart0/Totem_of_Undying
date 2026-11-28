@@ -33,7 +33,7 @@
 | M6 提交包冻结 | 12/20 | 学号目录合规；三行评测自测通过 |
 | M7 彩排 + 小组展示 | 12/21–22 | 统一 PPT、两轮彩排、全员 Q&A |
 
-> 完整方案、每人任务与个人 DDL 见同目录 `../../分工输出/`（`分工总方案.pdf` + `todo_A~D.pdf`，含 markdown 源文件）。若展示日与假设（12/22）不同，以实际展示日倒推锚定 M6/M7，其余按比例压缩。
+> 完整方案、每人任务与个人 DDL 见 `docs/分工输出/`（`分工总方案.pdf` + `todo_A~D.pdf`，含 markdown 源文件，可在外部目录改后重编）。若展示日与假设（12/22）不同，以实际展示日倒推锚定 M6/M7，其余按比例压缩。
 
 ## 环境搭建（Linux / WSL2）
 
@@ -74,6 +74,16 @@ print('REAL_ENV_RESET_OK', sorted(env.reset().keys())); env.close()"
 xvfb-run -a python scripts/mcrl.py eval --agent noop         --workers 10 --out runs/eval/noop.json
 xvfb-run -a python scripts/mcrl.py eval --agent daytime      --workers 10 --out runs/eval/daytime.json
 xvfb-run -a python scripts/mcrl.py eval --agent random_macro --workers 10 --out runs/eval/random_macro.json
+
+# 三基线一键跑批（含环境自检、死因统计、对比表；后台跑：nohup bash scripts/eval_baselines.sh 4 ...）
+bash scripts/eval_baselines.sh 4
+
+# 结果汇总（对比表 + 每种子明细，输出 runs/eval/summary_baselines.md）
+python scripts/aggregate_results.py runs/eval/noop.json runs/eval/daytime.json runs/eval/random_macro.json --md runs/eval/summary_baselines.md
+
+# 提交合规检查（打包前必跑）与打包
+python scripts/check_submission.py --dir release/<学号> --sid <学号>
+python scripts/package_submission.py --sid <学号>
 
 # mock 冒烟（任何代码改动先在这里验证）
 python scripts/mcrl.py ppo --env mock --run runs/mock --num-envs 4 --total-ticks 50000 --device cpu
