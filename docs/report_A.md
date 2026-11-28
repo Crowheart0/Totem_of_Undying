@@ -10,11 +10,13 @@
 - **任务**：用 MineRL 0.4.4 训练智能体，在真实 Minecraft 生存世界从清晨活到第二天
   （24000 游戏刻）。世界会时间流逝、天黑刷怪、饥饿掉血。
 - **路线**：路线 3（混合 DAPG）——行为克隆初始化 + PPO + 持续模仿损失；覆盖全部 5 个 TODO。
-- **环境**：Linux / WSL2 + Python 3.8 + JDK 8（精确 8）+ Xvfb；`minerl-0.4.4` 预构建 wheel
+- **环境**：Linux / WSL2 + Python 3.8 + JDK 8（精确 8）；`minerl-0.4.4` 预构建 wheel
   （PyPI 源码包有构建缺陷，不从源码装）；NumPy 兼容补丁 `scripts/install_compat.py`。
-- **验证**：`tests.test_survival` 14 项通过、`tests.test_mc_rl` 23 项通过 / 6 项跳过
-  （跳过 = 未选路线 TODO + 自创任务接口）；真实环境 `REAL_ENV_RESET_OK`。
-- **算力**：CPU 即可；单实例约 3 核 / 2.3 GB，单局 7–20 分钟。
+- **无头显示**：Ubuntu 26.04 的 Xvfb 会让 LWJGL 2.9 崩溃（RandR 输出枚举为空），改用
+  **Xdummy 驱动 + Mesa llvmpipe 软件渲染**（`scripts/start_xserver.sh` + `dummy-xorg.conf`）。
+- **框架版本**：官方 v1.2.0（23800 统一完成阈值、兔肉/羊/鸡纳入狩猎、pov_size 声明、评测受限视图）。
+- **验证**：mock 测试套件 65 项通过（含新增规格/基础设施测试）；真实环境 `REAL_ENV_RESET_OK`。
+- **算力**：CPU 即可；单实例约 3 核 / 2.3 GB；llvmpipe 下真实环境单局约 7.7 分钟（seed 11 实测 462 秒）。
 
 ## 三基线
 
@@ -38,17 +40,28 @@
 > 数据来源：`runs/eval/{noop,daytime,random_macro,policy}.json`（`scripts/eval_baselines.sh` 产出，
 > `scripts/aggregate_results.py` 汇总）。判定口径 `survival_steps >= 23800`。
 
-**白天脚本行为核查**（TODO 1 的回放/统计佐证）：在 10 个评测种子中，白天脚本完成
-「原木→木板→木棍→工作台」全链的种子数为【】（本地 mock 验证时为 4/10，真实环境以回放为准）；
-宏动作直方图见各 json 的 `macro_hist` 字段。白天脚本不进食、不打怪、不挖洞，
-夜间无庇护，死因预期以 `night_monster` 为主。
+**白天脚本行为核查**（TODO 1，真实环境 seed 11 实测佐证）：完整走通「原木×2 → 木板 → 木棍 →
+工作台」合成链（`craft_planks×3 / craft_stick×1 / craft_table×1`），存活 23992 刻（`completed_day=true`，
+life 20 / food 20 / 无死因）。白天脚本不进食、不打怪、不挖洞，夜间只蹲下。
+
+**真实环境迭代记录（seed 11）**：
+
+| 版本 | 核心改动 | 结果 |
+| --- | --- | --- |
+| v1 | chop×2→转向→前进循环 | 228 挥击 0 原木；15785 刻死于夜间怪物 |
+| v4 | 12 拍集中爆点 | 全天仅 2.6 轮扫描；1 原木→木板+木棍；23977 刻 |
+| v5 | 3 拍爆点（144 攻击刻）+ 扫 90° 即跳走换位 | 2 原木→全链；23992 刻活过一天 |
+
+结论：真实环境与 mock 的关键差异是①挥击必须连续（徒手砍断原木约需 60 攻击刻，转向/移动打断瞄准）、
+②出生点植被距离分布不同——基线经真实环境三轮迭代后达标。
 
 ## 评测口径
 
 - **入口**：助教统一用 `evaluate(agent)`（Python API）在未改动的 `survive_day/` 上串行跑
   10 个固定种子（`11, 23, 47, 83, 149, 211, 307, 401, 503, 607`）；
   小组自测用 CLI `--agent policy --checkpoint ... --workers 10 --record`（并行、可出回放）。
-- **判定**：「活过一天」= `survival_steps >= 23800`；`survived_day` 字段几乎恒为 False，不用。
+- **判定**：「活过一天」= `survival_steps >= 23800`；v1.2.0 起 `completed_day` / `completed_day_count`
+  字段按此阈值统计（旧版 `survived_day` 只在精确 24000 时为真，已由框架修复）。
 - **提交接口**：`submission.py` 模块级 `agent(observation, env) -> action`，
   `Path(__file__).parent` 相对加载权重，导入无训练副作用（本地已通过三行评测自测）。
 - **合规**：`scripts/check_submission.py` 逐项核对（学号目录 / 英文文件名 / 无 `__pycache__` /
