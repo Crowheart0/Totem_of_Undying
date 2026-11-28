@@ -49,6 +49,10 @@ python -m pip install ./minerl-0.4.4-cp38-cp38-linux_x86_64.whl
 # NumPy 兼容补丁（np.bool / np.int / np.float）+ 其余依赖
 python scripts/install_compat.py
 python -m pip install -r requirements.txt
+
+# 无头显示（Ubuntu 24.04+/26.04 必须）：Xvfb 会崩 LWJGL2，用 Xdummy + Mesa 软件渲染
+sudo apt install -y xserver-xorg-video-dummy x11-utils x11-xserver-utils mesa-utils \
+    libgl1-mesa-dri libglx-mesa0 libgl1 xauth
 ```
 
 验证（不启动游戏）：
@@ -59,10 +63,11 @@ python -m unittest tests.test_mc_rl      # 23 项通过 / 6 项跳过（未选�
 python scripts/mcrl.py tables
 ```
 
-验证真实环境（无显示器机器用 `xvfb-run -a`），看到 `REAL_ENV_RESET_OK` 即链路全通：
+验证真实环境（先起 Xdummy，再跑验收），看到 `REAL_ENV_RESET_OK` 即链路全通：
 
 ```bash
-xvfb-run -a python -c "from survive_day import make_env; \
+bash scripts/start_xserver.sh && export DISPLAY=:1
+python -c "from survive_day import make_env; \
 env = make_env(11, action_repeat=8, strip_reward=True); \
 print('REAL_ENV_RESET_OK', sorted(env.reset().keys())); env.close()"
 ```
@@ -70,10 +75,12 @@ print('REAL_ENV_RESET_OK', sorted(env.reset().keys())); env.close()"
 ## 常用命令
 
 ```bash
-# 三基线（真实环境，--workers 按机器核数调小；每 worker ≈ 3 核 / 2.3 GB）
-xvfb-run -a python scripts/mcrl.py eval --agent noop         --workers 10 --out runs/eval/noop.json
-xvfb-run -a python scripts/mcrl.py eval --agent daytime      --workers 10 --out runs/eval/daytime.json
-xvfb-run -a python scripts/mcrl.py eval --agent random_macro --workers 10 --out runs/eval/random_macro.json
+# 三基线（单条跑时用这个；先 export DISPLAY=:1）
+python scripts/mcrl.py eval --agent noop         --workers 10 --out runs/eval/noop.json
+python scripts/mcrl.py eval --agent daytime      --workers 10 --out runs/eval/daytime.json
+python scripts/mcrl.py eval --agent random_macro --workers 10 --out runs/eval/random_macro.json
+
+bash scripts/start_xserver.sh && export DISPLAY=:1   # 先起 Xdummy（每次新开终端都要 export DISPLAY）
 
 # 三基线一键跑批（含环境自检、死因统计、对比表；后台跑：nohup bash scripts/eval_baselines.sh 4 ...）
 bash scripts/eval_baselines.sh 4
@@ -89,13 +96,13 @@ python scripts/package_submission.py --sid <学号>
 python scripts/mcrl.py ppo --env mock --run runs/mock --num-envs 4 --total-ticks 50000 --device cpu
 
 # 路线 3 训练链：老师示范 → BC → DAPG（模仿初始化 + PPO + 持续模仿损失）
-xvfb-run -a python scripts/mcrl.py demo --run runs/demo --num-envs 8 --steps 1500
-xvfb-run -a python scripts/mcrl.py bc   --run runs/bc --demos runs/demo/demo_0.npz
-xvfb-run -a python scripts/mcrl.py ppo  --run runs/dapg --init runs/bc/bc.pt \
+python scripts/mcrl.py demo --run runs/demo --num-envs 8 --steps 1500
+python scripts/mcrl.py bc   --run runs/bc --demos runs/demo/demo_0.npz
+python scripts/mcrl.py ppo  --run runs/dapg --init runs/bc/bc.pt \
     --num-envs 8 --total-ticks 100000 --bc-coef 0.5 --bc-decay 0.98 --lr 1e-4 --device cpu
 
 # 自测与可视化
-xvfb-run -a python scripts/mcrl.py eval --agent policy --checkpoint runs/dapg/best.pt --workers 10 --record --out runs/eval/policy.json
+python scripts/mcrl.py eval --agent policy --checkpoint runs/dapg/best.pt --workers 10 --record --out runs/eval/policy.json
 python scripts/mcrl.py render --run runs/eval --npz runs/eval/replays/eval_policy_seed11.npz
 python scripts/mcrl.py dashboard --runs 'runs/sweep/*' --evals 'runs/eval/*.json' --out runs/dashboard.html
 ```
