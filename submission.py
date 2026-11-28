@@ -23,5 +23,7 @@ HERE = Path(__file__).resolve().parent
 
 # best.pt 由 D 在整合阶段产出（D0+16 候选、D0+20 定稿），放到 weights/ 下即可。
 # 评测时 deterministic=True：10 个固定种子各建一个新 env，Agent 内部会按 env 自动重置记忆。
+# v1.2.0 口径：评测端读 agent.pov_size 决定画面尺寸，PolicyAgent 默认 64（训练也用默认 64，保持一致）；
+# 评测端只给 agent 传 action_space/action_repeat 的受限视图，PolicyAgent 只用标准观测，兼容。
 model, _ = load_checkpoint(str(HERE / "weights" / "best.pt"), device="cpu")
 agent = PolicyAgent(model, device="cpu", deterministic=True)

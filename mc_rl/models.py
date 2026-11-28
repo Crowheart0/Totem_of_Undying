@@ -9,6 +9,10 @@ import torch
 from torch import nn
 from torch.distributions import Categorical
 
+# PovEncoder 卷积后统一池化到 4×4，再进固定大小的 Linear。
+# 这样任意分辨率（含默认 64）都能用同一套权重；64 输入下 4×4 恒等，老 checkpoint 兼容。
+POV_POOL = (4, 4)
+
 NEG_INF = -1e8
 
 
@@ -25,8 +29,9 @@ class PovEncoder(nn.Module):
             _init(nn.Conv2d(3, 32, 8, stride=4), 2 ** 0.5), nn.ReLU(),
             _init(nn.Conv2d(32, 64, 4, stride=2), 2 ** 0.5), nn.ReLU(),
             _init(nn.Conv2d(64, 64, 3, stride=1), 2 ** 0.5), nn.ReLU(),
+            nn.AdaptiveAvgPool2d(POV_POOL),  # 任意尺寸 -> 固定 4×4；无参数，老权重兼容
             nn.Flatten(),
-            _init(nn.Linear(64 * 4 * 4, out_dim), 2 ** 0.5), nn.ReLU(),
+            _init(nn.Linear(64 * POV_POOL[0] * POV_POOL[1], out_dim), 2 ** 0.5), nn.ReLU(),
         )
 
     def forward(self, pov):
@@ -36,11 +41,12 @@ class PovEncoder(nn.Module):
 
 
 class ActorCritic(nn.Module):
-    def __init__(self, vec_dim, num_actions, arch="cnn", hidden=256, vec_hidden=128):
+    def __init__(self, vec_dim, num_actions, arch="cnn", hidden=256, vec_hidden=128, pov_size=64):
         super().__init__()
         self.arch = arch
         self.vec_dim = vec_dim
         self.num_actions = num_actions
+        self.hidden, self.vec_hidden, self.pov_size = hidden, vec_hidden, pov_size
         self.vec = nn.Sequential(
             _init(nn.Linear(vec_dim, vec_hidden), 2 ** 0.5), nn.Tanh(),
             _init(nn.Linear(vec_hidden, vec_hidden), 2 ** 0.5), nn.Tanh(),
@@ -86,7 +92,8 @@ class ActorCritic(nn.Module):
         return action, dist.log_prob(action), value
 
     def config(self):
-        return {"vec_dim": self.vec_dim, "num_actions": self.num_actions, "arch": self.arch}
+        return {"vec_dim": self.vec_dim, "num_actions": self.num_actions, "arch": self.arch,
+                "hidden": self.hidden, "vec_hidden": self.vec_hidden, "pov_size": self.pov_size}
 
 
 def to_tensors(batch, device):
@@ -99,15 +106,36 @@ def to_tensors(batch, device):
 
 def save_checkpoint(path, model, extra=None, state_dict=None):
     """state_dict 不给就存模型当前权重（例如 best.pt 要存产生这批成绩的、更新前的权重）。"""
-    torch.save({"config": model.config(), "state_dict": state_dict if state_dict is not None else model.state_dict(),
-                "extra": extra or {}}, path)
+    import os
+    import tempfile
+
+    handle, temporary = tempfile.mkstemp(prefix="checkpoint_", suffix=".pt", dir=os.path.dirname(path) or ".")
+    os.close(handle)
+    try:
+        torch.save({"config": model.config(), "state_dict": state_dict if state_dict is not None else model.state_dict(),
+                    "extra": extra or {}}, temporary)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 def load_checkpoint(path, device="cpu", upgrade=False):
     """upgrade=True：把旧检查点扩展到当前的完整向量长度和动作数，用于继续训练。
     新增的输入列权重为 0、新增动作的 logit 偏置为 -8：原有动作的概率分布几乎不变（新动作初始概率 < 0.1%），
     新动作仍然可以在继续训练中学会。"""
-    data = torch.load(path, map_location=device)
+    # PyTorch <=2.5.1 的 weights_only 仍会走不安全的旧 tar 路径（CVE-2025-32434）。
+    # 本项目只接受 torch.save 默认的现代权重 ZIP，且禁止转入 TorchScript 加载器。
+    from zipfile import ZipFile
+
+    with open(path, "rb") as handle:
+        if handle.read(4) != b"PK\x03\x04":
+            raise ValueError("Only modern torch.save ZIP checkpoints are accepted; legacy pickle/tar is disabled")
+    with ZipFile(path) as archive:
+        names = archive.namelist()
+        if any(n.endswith("/constants.pkl") for n in names) or not any(n.endswith("/data.pkl") for n in names):
+            raise ValueError("Expected a state-dict checkpoint, not a TorchScript archive")
+    data = torch.load(path, map_location=device, weights_only=True)
     config = dict(data["config"])
     model = ActorCritic(**config).to(device)
     model.load_state_dict(data["state_dict"])
@@ -118,7 +146,8 @@ def load_checkpoint(path, device="cpu", upgrade=False):
 
     if config["vec_dim"] >= vector_size() and config["num_actions"] >= NUM_MACROS:
         return model, data.get("extra", {})
-    new = ActorCritic(vector_size(), NUM_MACROS, arch=config["arch"]).to(device)
+    new = ActorCritic(**{**config, "vec_dim": max(config["vec_dim"], vector_size()),
+                         "num_actions": max(config["num_actions"], NUM_MACROS)}).to(device)
     state = new.state_dict()
     for key, value in model.state_dict().items():
         target = state[key]

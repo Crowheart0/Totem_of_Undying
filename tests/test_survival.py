@@ -4,6 +4,7 @@ import unittest
 
 from survive_day.constants import (
     CRAFT_ITEMS,
+    DAY_COMPLETION_STEPS,
     EVAL_SEEDS,
     INVENTORY_ITEMS,
     MAX_EPISODE_STEPS,
@@ -88,10 +89,16 @@ class SpecificationTests(unittest.TestCase):
                 "wooden_sword": 8,
                 "beef": 16,
                 "porkchop": 16,
+                "mutton": 16,
+                "chicken": 16,
+                "rabbit": 16,
                 "coal": 16,
                 "torch": 32,
                 "cooked_beef": 64,
                 "cooked_porkchop": 64,
+                "cooked_mutton": 64,
+                "cooked_chicken": 64,
+                "cooked_rabbit": 64,
             },
         )
         self.assertTrue(all(item["amount"] == 1 for item in REWARD_SCHEDULE))
@@ -99,8 +106,105 @@ class SpecificationTests(unittest.TestCase):
     def test_craft_lists_do_not_overlap(self):
         self.assertFalse(set(CRAFT_ITEMS) & set(NEARBY_CRAFT_ITEMS) - {"none"})
         self.assertFalse(set(CRAFT_ITEMS) & set(NEARBY_SMELT_ITEMS) - {"none"})
-        for item in ("beef", "porkchop", "cooked_beef", "log"):
+        for item in ("beef", "porkchop", "mutton", "chicken", "rabbit",
+                     "cooked_beef", "cooked_rabbit", "log"):
             self.assertIn(item, INVENTORY_ITEMS)
+
+    def test_resolution_declaration_is_normalized(self):
+        from survive_day.survive_specs import _java_major, normalize_resolution
+
+        self.assertEqual(normalize_resolution(96), (96, 96))
+        self.assertEqual(normalize_resolution((128, 96)), (128, 96))
+        self.assertEqual(normalize_resolution(None), (64, 64))
+        with self.assertRaisesRegex(ValueError, "between 48 and 512"):
+            normalize_resolution((32, 32))
+        with self.assertRaisesRegex(ValueError, "width, height"):
+            normalize_resolution((96,))
+        self.assertEqual(_java_major('openjdk version "1.8.0_392"'), 8)
+        self.assertEqual(_java_major('openjdk version "11.0.24"'), 11)
+        self.assertIsNone(_java_major("not a java version"))
+
+    def test_minerl_handlers_accept_every_documented_resolution(self):
+        from survive_day.survive_specs import SurviveDayEnvSpec
+
+        for size in (64, 96, 128):
+            try:
+                spec = SurviveDayEnvSpec(world_seed=11, resolution=(size, size))
+            except ModuleNotFoundError as error:
+                self.skipTest(f"MineRL optional integration test: {error}")
+            self.assertEqual(len(spec.create_observables()), 5)
+            self.assertEqual(len(spec.create_actionables()), 15)
+            self.assertEqual(len(spec.create_rewardables()), 1)
+
+    def test_eval_resolution_prefers_explicit_then_model_metadata(self):
+        from survive_day.eval import agent_pov_size
+
+        class Agent:
+            pass
+
+        explicit = Agent()
+        explicit.pov_size = (128, 96)
+        self.assertEqual(agent_pov_size(explicit), (128, 96))
+        detected = Agent()
+        detected.model = type("Model", (), {"pov_size": 96})()
+        self.assertEqual(agent_pov_size(detected), (96, 96))
+        self.assertEqual(agent_pov_size(Agent()), (64, 64))
+
+    def test_evaluate_reports_the_resolution_and_completion_rule(self):
+        from unittest.mock import patch
+        from survive_day.eval import evaluate
+
+        agent = type("Agent", (), {"pov_size": 96})()
+        episode = {
+            "seed": 11,
+            "survival_steps": DAY_COMPLETION_STEPS,
+            "survived_day": True,
+            "alive": True,
+            "life": 20,
+            "food": 12,
+        }
+        with patch("survive_day.eval.run_episode", return_value=episode) as run:
+            report = evaluate(agent, seeds=(11,))
+        self.assertEqual(report["pov_size"], [96, 96])
+        self.assertEqual(report["completed_day_count"], 1)
+        self.assertEqual(run.call_args.kwargs["resolution"], (96, 96))
+
+    def test_eval_agent_gets_action_surface_but_not_raw_environment(self):
+        from unittest.mock import patch
+        from survive_day.eval import run_episode
+
+        class Space:
+            def no_op(self):
+                return {"attack": 0}
+
+        class Env:
+            action_space = Space()
+            action_repeat = 3
+            secret_seed = 11
+
+            def reset(self):
+                return {}
+
+            def step(self, action):
+                return {}, 0.0, True, {
+                    "survival_steps": 1, "survived_day": False,
+                    "life": 20, "food": 20, "alive": True,
+                }
+
+            def close(self):
+                pass
+
+        seen = {}
+
+        def agent(_observation, env):
+            seen["repeat"] = env.action_repeat
+            seen["has_step"] = hasattr(env, "step")
+            seen["has_seed"] = hasattr(env, "secret_seed")
+            return env.action_space.no_op()
+
+        with patch("survive_day.eval.make_env", return_value=Env()):
+            run_episode(agent, 11, action_repeat=3)
+        self.assertEqual(seen, {"repeat": 3, "has_step": False, "has_seed": False})
 
     def test_vector_features_leave_out_the_image(self):
         flat_names = [name for _group, name in VECTOR_OBSERVATION_FIELDS]
@@ -147,6 +251,21 @@ class WrapperTests(unittest.TestCase):
         self.assertEqual(info["survival_steps"], 4)
         self.assertEqual(reward, 2 * (1.0 + STEP_ALIVE_REWARD) + SURVIVE_DAY_BONUS)
         self.assertEqual(observation["life_stats"]["food"], 17)
+
+    def test_alive_malmo_timeup_near_day_end_counts_as_survived(self):
+        class EarlyTimeUp(FakeClock):
+            def step(self, action):
+                observation, reward, _done, info = super().step(action)
+                return observation, reward, True, info
+
+        env = SurviveDayWrapper(EarlyTimeUp(alive_for=100), action_repeat=1)
+        env.reset()
+        env.steps = DAY_COMPLETION_STEPS - 1
+        _observation, reward, done, info = env.step({"attack": 0})
+        self.assertTrue(done)
+        self.assertTrue(info["survived_day"])
+        self.assertEqual(info["survival_steps"], DAY_COMPLETION_STEPS)
+        self.assertEqual(reward, 1.0 + STEP_ALIVE_REWARD + SURVIVE_DAY_BONUS)
 
     def test_eval_mode_drops_reward_but_keeps_the_step_count(self):
         env = SurviveDayWrapper(
@@ -204,6 +323,18 @@ class ScoringTests(unittest.TestCase):
 
     def test_odd_count_median_picks_the_middle(self):
         self.assertEqual(median([3, 1, 2]), 2.0)
+
+    def test_published_completion_threshold_repairs_historical_false_flag(self):
+        report = summarize([{
+            "seed": 11,
+            "survival_steps": DAY_COMPLETION_STEPS,
+            "survived_day": False,
+            "alive": True,
+            "life": 20,
+        }])
+        self.assertEqual(report["survived_day_count"], 0)
+        self.assertEqual(report["completed_day_count"], 1)
+        self.assertTrue(report["episodes"][0]["completed_day"])
 
 
 if __name__ == "__main__":

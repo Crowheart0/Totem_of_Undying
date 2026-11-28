@@ -1,6 +1,7 @@
 """公开常数与包装器。MineRL 环境通过 make_env 延迟导入。"""
 
 from survive_day.constants import (
+    DAY_COMPLETION_STEPS,
     ENV_ID,
     EVAL_SEEDS,
     MAX_EPISODE_STEPS,
@@ -18,6 +19,7 @@ def make_env(*args, **kwargs):
 
 __all__ = [
     "ENV_ID",
+    "DAY_COMPLETION_STEPS",
     "EVAL_SEEDS",
     "MAX_EPISODE_STEPS",
     "REWARD_SCHEDULE",

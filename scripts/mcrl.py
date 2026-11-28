@@ -26,6 +26,10 @@ def _display_env(args):
     """Minecraft 需要 X 显示。没有 DISPLAY 时自己起一个 Xvfb。"""
     if args.env == "mock":
         return None
+    from survive_day.survive_specs import require_java8
+
+    require_java8()
+    os.environ.setdefault("LP_NUM_THREADS", "2")  # 软件 OpenGL 不要给每个游戏实例开满所有核
     from mc_rl.display import ensure_display
 
     return ensure_display()
@@ -41,6 +45,7 @@ def _vec(args, expert=True):
         "action_repeat": args.action_repeat,
         "display": os.environ.get("DISPLAY"),
         "launch_stagger": 0.0 if args.env == "mock" else args.start_delay,
+        "pov_size": int(getattr(args, "pov_size", 64) or 64),
         "env_vars": {k: os.environ[k] for k in ("JAVA_HOME", "PATH", "MINERL_GRADLE_USER_HOME") if k in os.environ},
     }
     return SubprocVecEnv(args.num_envs, spec)
@@ -52,6 +57,13 @@ def _device(args):
     if args.device == "auto":
         return "cuda" if torch.cuda.is_available() else "cpu"
     return args.device
+
+
+def _model_resolution(args, model):
+    expected = int(getattr(model, "pov_size", 64))
+    if args.pov_size is not None and args.pov_size != expected:
+        raise ValueError(f"Checkpoint expects {expected} pixels, got --pov-size {args.pov_size}")
+    args.pov_size = expected
 
 
 def _log_to(run_dir):
@@ -84,6 +96,9 @@ def cmd_demo(args):
     from mc_rl.ppo import parse_seeds
     from mc_rl.render import render_all_replays
 
+    assigned = args.fixed_tasks.split(",") if args.fixed_tasks else None
+    if assigned is not None and len(assigned) != args.num_envs:
+        raise ValueError("--fixed-tasks must assign exactly one task per environment")
     _display_env(args)
     log = _log_to(args.run)
     vec = _vec(args)
@@ -91,7 +106,7 @@ def cmd_demo(args):
         weights = json.loads(args.task_weights) if args.task_weights else None
         _, episodes = collect(vec, None, args.steps, args.tasks.split(","), parse_seeds(args.train_seeds),
                               beta=1.0, seed=args.seed, out_path=os.path.join(args.run, f"demo_{args.seed}.npz"),
-                              run_dir=args.run, log_fn=log, task_weights=weights)
+                              run_dir=args.run, log_fn=log, task_weights=weights, per_env_tasks=assigned)
     finally:
         vec.close()
     log(json.dumps(summarize_episodes(episodes), ensure_ascii=False, indent=1))
@@ -106,17 +121,23 @@ def cmd_bc(args):
     log = _log_to(args.run)
     drop = [t for t in (args.drop_tasks or "").split(",") if t]
     data = load_demos(args.demos + list(args.drop_from or []), drop_tasks=drop, drop_from=args.drop_from or [])
+    if args.pov_size is not None and data["pov"].shape[1:3] != (args.pov_size, args.pov_size):
+        raise ValueError("--pov-size differs from the demonstration image size")
     log(f"示范样本 {len(data['labels'])}")
     init = None
     if args.init:
         from mc_rl.models import load_checkpoint
 
         init, _ = load_checkpoint(args.init, _device(args), upgrade=True)
+        if init.pov_size != data["pov"].shape[1]:
+            raise ValueError("BC initialization checkpoint and demonstrations use different resolutions")
     model, history = train_bc(data, model=init, arch=args.arch, epochs=args.epochs, device=_device(args), log_fn=log,
-                              balance=args.balance, lr=args.lr)
+                              balance=args.balance, lr=args.lr, seed=args.seed)
     best = next((h for h in reversed(history) if h.get("best")), history[-1])
-    torch.save({"config": model.config(), "state_dict": model.state_dict(), "extra": {"bc": best}},
-               os.path.join(args.run, "bc.pt"))
+    from mc_rl.models import save_checkpoint
+    save_checkpoint(os.path.join(args.run, "bc.pt"), model,
+                    {"bc": best, "cfg": {"env_kind": args.env, "seed": args.seed,
+                                          "pov_size": model.pov_size}})
     with open(os.path.join(args.run, "bc_history.json"), "w") as handle:
         json.dump(history, handle, indent=1, ensure_ascii=False)
 
@@ -135,8 +156,10 @@ def cmd_dagger(args):
     device = _device(args)
     if args.init:
         model, _ = load_checkpoint(args.init, device, upgrade=True)
+        _model_resolution(args, model)
     else:
-        model = ActorCritic(vector_size(len(TASKS)), NUM_MACROS, arch=args.arch).to(device)
+        model = ActorCritic(vector_size(len(TASKS)), NUM_MACROS, arch=args.arch,
+                            pov_size=args.pov_size or 64).to(device)
     vec = _vec(args)
     try:
         run_dagger(vec, model, args.rounds, args.steps, args.tasks.split(","), parse_seeds(args.train_seeds),
@@ -159,15 +182,18 @@ def cmd_ppo(args):
     init = None
     if args.init:
         init, _ = load_checkpoint(args.init, device, upgrade=True)
+        _model_resolution(args, init)
         log(f"从 {args.init} 初始化")
     cfg = {k: getattr(args, k) for k in ("num_envs", "rollout_steps", "epochs", "minibatch", "gamma", "lam", "clip",
                                          "lr", "ent_coef", "vf_coef", "bc_coef", "bc_decay", "bc_min", "total_ticks",
                                          "tasks", "arch", "seed", "train_seeds", "replay_every", "action_repeat",
-                                         "curriculum_floor", "staged", "start_stage")}
+                                         "curriculum_floor", "staged", "start_stage", "critic_warmup")}
     cfg["staged"] = bool(cfg["staged"])
+    cfg.update(total_steps=args.total_steps, max_episodes=args.max_episodes,
+               pov_size=args.pov_size or 64, env_kind=args.env)
     if args.task_weights:
         cfg["task_weights"] = json.loads(args.task_weights)
-    vec = _vec(args, expert=True)
+    vec = _vec(args, expert=args.bc_coef > 0)
     try:
         train_ppo(vec, cfg, args.run, init=init, device=device, log_fn=log)
     finally:
@@ -186,10 +212,11 @@ def cmd_eval(args):
     env_vars = {k: os.environ[k] for k in ("DISPLAY", "JAVA_HOME", "PATH") if k in os.environ}
     report = evaluate_parallel(args.agent, args.checkpoint, seeds=seeds, task=args.task,
                                action_repeat=args.action_repeat, workers=args.workers, record=args.record,
-                               out_dir=args.run, env_kind=args.env, env_vars=env_vars)
+                               out_dir=args.run, env_kind=args.env, env_vars=env_vars,
+                               pov_size=args.pov_size, validation=args.validation)
     out = args.out or os.path.join(args.run, f"eval_{args.agent}.json")
     write_report(report, out)
-    print(f"{args.agent}: 中位存活 {report['median_survival_steps']}，活过一天 {report['survived_day_count']}/"
+    print(f"{args.agent} ({args.env}): 中位存活 {report['median_survival_steps']}，活过一天 {report['completed_day_count']}/"
           f"{len(report['episodes'])}，死因 {report['death_causes']} -> {out}")
     if args.record:
         render_all_replays(args.run)
@@ -231,6 +258,9 @@ def main(argv=None):
         p.add_argument("--action-repeat", type=int, default=8)
         p.add_argument("--device", default="auto")
         p.add_argument("--seed", type=int, default=0)
+        p.add_argument("--pov-size", type=int, default=None,
+                       help="画面边长（48-512），训练与评测需一致")
+        p.add_argument("--torch-threads", type=int, default=2, help="每个训练进程的 PyTorch CPU 线程数")
         if envs:
             p.add_argument("--num-envs", type=int, default=8)
             p.add_argument("--start-delay", type=float, default=3.0)
@@ -246,6 +276,7 @@ def main(argv=None):
     p.add_argument("--run", required=True)
     p.add_argument("--steps", type=int, default=500, help="每个环境的决策步")
     p.add_argument("--task-weights", help="任务采样权重 JSON")
+    p.add_argument("--fixed-tasks", help="固定每个 worker 的任务（逗号分隔）；重置后仍保持该任务")
     p.set_defaults(fn=cmd_demo)
 
     p = sub.add_parser("bc")
@@ -281,7 +312,7 @@ def main(argv=None):
     p.add_argument("--run", required=True)
     p.add_argument("--init")
     p.add_argument("--task-weights", help='固定任务权重 JSON，例如 {"survive_day": 1}')
-    for key in ("rollout_steps", "epochs", "minibatch", "total_ticks", "replay_every"):
+    for key in ("rollout_steps", "epochs", "minibatch", "total_ticks", "replay_every", "critic_warmup"):
         p.add_argument("--" + key.replace("_", "-"), type=int, default=DEFAULTS[key])
     for key in ("gamma", "lam", "clip", "lr", "ent_coef", "vf_coef", "bc_coef", "bc_decay", "bc_min",
                 "curriculum_floor"):
@@ -289,11 +320,13 @@ def main(argv=None):
     p.add_argument("--arch", default=DEFAULTS["arch"], choices=("cnn", "mlp"))
     p.add_argument("--staged", type=int, default=1, help="1=按阶段解锁的课程，0=所有任务一起自适应采样")
     p.add_argument("--start-stage", type=int, default=0)
+    p.add_argument("--total-steps", type=int, default=DEFAULTS["total_steps"], help="策略决策步上限")
+    p.add_argument("--max-episodes", type=int, default=DEFAULTS["max_episodes"], help="完整训练局数上限")
     p.set_defaults(fn=cmd_ppo)
 
     p = sub.add_parser("eval")
     common(p, envs=False)
-    p.add_argument("--agent", choices=("policy", "random_macro", "daytime", "noop"), default="policy")
+    p.add_argument("--agent", choices=("policy", "policy_safe", "random_macro", "random_safe", "daytime", "noop"), default="policy")
     p.add_argument("--checkpoint")
     p.add_argument("--task", default="survive_day")
     p.add_argument("--run", default=os.path.join(ROOT, "runs", "eval"))
@@ -301,6 +334,7 @@ def main(argv=None):
     p.add_argument("--seeds")
     p.add_argument("--workers", type=int, default=10)
     p.add_argument("--record", action="store_true")
+    p.add_argument("--validation", action="store_true", help="使用独立验证种子，禁止包含正式评测种子")
     p.set_defaults(fn=cmd_eval)
 
     p = sub.add_parser("render")
@@ -315,6 +349,15 @@ def main(argv=None):
     p.set_defaults(fn=cmd_dashboard)
 
     args = parser.parse_args(argv)
+    if getattr(args, "pov_size", None) is not None and not 48 <= args.pov_size <= 512:
+        parser.error("--pov-size must be between 48 and 512")
+    if hasattr(args, "torch_threads"):
+        import torch
+        if args.torch_threads < 1:
+            parser.error("--torch-threads must be positive")
+        os.environ["OMP_NUM_THREADS"] = str(args.torch_threads)
+        os.environ["MKL_NUM_THREADS"] = str(args.torch_threads)
+        torch.set_num_threads(args.torch_threads)
     args.fn(args)
 
 

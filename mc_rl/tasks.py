@@ -15,7 +15,9 @@
 import math
 from collections import defaultdict
 
-from survive_day.constants import MAX_EPISODE_STEPS, REWARD_SCHEDULE
+from survive_day.constants import DAY_COMPLETION_STEPS, MAX_EPISODE_STEPS, REWARD_SCHEDULE
+
+from mc_rl.features import MEAT_ITEMS
 
 SUNSET_TICK = 12000
 NIGHT_TICK = 13000
@@ -79,12 +81,18 @@ class Task:
         if abs(total - 100.0) > 1e-6:
             raise ValueError(f"任务 {name} 的得分表合计 {total}，应为 100")
         keys = [m.key for m in self.milestones]
+        if len(keys) != len(set(keys)):
+            raise ValueError(f"任务 {name} 有重复里程碑 key")
         if success not in keys:
             raise ValueError(f"任务 {name} 的成功里程碑 {success} 不在得分表里")
+        seen = set()
         for m in self.milestones:
             for need in m.requires:
                 if need not in keys:
                     raise ValueError(f"{name}.{m.key} 的前置 {need} 不存在")
+                if need not in seen:
+                    raise ValueError(f"{name}.{m.key} 的前置 {need} 必须排在它之前")
+            seen.add(m.key)
 
 
 # ---------------------------------------------------------------- 判定小工具
@@ -251,7 +259,7 @@ TASKS = (
     Task(
         "hunt",
         "狩猎",
-        "找到牛或猪，靠近后挥击，捡起掉落的生肉。",
+        "找到会掉肉的牛、猪、羊、鸡或兔子，靠近后挥击并捡起生肉。",
         horizon=6000,
         milestones=[
             M("meat1", "获得 1 块肉", 50, 20, got("meat", 1)),
@@ -332,7 +340,7 @@ TASKS = (
             M("t12000", "活到 12000 刻（日落）", 15, 10, alive_until(12000), ["t6000"]),
             M("t18000", "活到 18000 刻（午夜）", 20, 20, alive_until(18000), ["t12000"]),
             M("t24000", "活到任务结束（≥23800 刻；Malmo 会在 24000 前几十刻按时间结束）", 25, 50,
-              alive_until(MAX_EPISODE_STEPS - 200), ["t18000"]),
+              alive_until(DAY_COMPLETION_STEPS), ["t18000"]),
             M("fed", "结束时饥饿 ≥ 10", 10, 5, end_food_at_least(10), ["t12000"], at_end=True),
         ],
         success="t24000",
@@ -545,7 +553,7 @@ class TaskTracker:
         self.min_life = min(self.min_life, state["life"])
         if state["hand"] == "wooden_sword":
             self.events["hold_sword"] += 1
-        if state["hand"] in ("beef", "porkchop", "cooked_beef", "cooked_porkchop"):
+        if state["hand"] in MEAT_ITEMS:
             self.events["hold_meat"] += 1
         if macro == "eat" and (state["meat"] < prev["meat"] or state["food"] > prev["food"]):
             self.events["ate"] += 1

@@ -6,6 +6,7 @@ except ImportError:  # 没有安装 MineRL 时，单元测试仍能跑包装器�
     gym = None
 
 from survive_day.constants import (
+    DAY_COMPLETION_STEPS,
     HIGH_LEVEL_ACTIONS,
     MAX_EPISODE_STEPS,
     STEP_ALIVE_REWARD,
@@ -76,6 +77,7 @@ class SurviveDayWrapper(_WrapperBase):
         self.action_repeat = int(action_repeat)
         self.strip_reward = bool(strip_reward)
         self.max_episode_steps = int(max_episode_steps)
+        self.completion_steps = min(self.max_episode_steps, DAY_COMPLETION_STEPS)
         self.steps = 0
 
     def reset(self, **kwargs):
@@ -98,7 +100,7 @@ class SurviveDayWrapper(_WrapperBase):
                 reward += STEP_ALIVE_REWARD
                 if done or self.steps >= self.max_episode_steps:
                     done = True
-                    survived = self.steps >= self.max_episode_steps
+                    survived = self.steps >= self.completion_steps
                     if survived:
                         reward += SURVIVE_DAY_BONUS
             else:

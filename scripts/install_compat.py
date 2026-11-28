@@ -26,7 +26,7 @@ for _name, _type in (
     ("str", str),
     ("complex", complex),
 ):
-    if not hasattr(_np, _name):
+    if _name not in _np.__dict__:
         setattr(_np, _name, _type)
 '''
 
@@ -34,7 +34,7 @@ for _name, _type in (
 def main():
     targets = [Path(p) for p in site.getsitepackages()]
     user_site = site.getusersitepackages()
-    if user_site:
+    if user_site and sys.prefix == sys.base_prefix:
         targets.append(Path(user_site))
     written = []
     for target in targets:

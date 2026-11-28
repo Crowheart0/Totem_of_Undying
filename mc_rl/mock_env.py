@@ -10,6 +10,7 @@ import math
 
 import numpy as np
 
+from mc_rl.features import MEAT_ITEMS
 from survive_day.constants import INVENTORY_ITEMS, MAX_EPISODE_STEPS, STEP_ALIVE_REWARD
 from survive_day.wrappers import action_for_repeat
 
@@ -66,7 +67,8 @@ class MockSurviveEnv:
         self.hand = "air"
         self.trees = [[float(rng.uniform(-14, 14)), float(rng.uniform(-14, 14)), 4] for _ in range(6)]
         self.animals = [[float(rng.uniform(-20, 20)), float(rng.uniform(-20, 20)),
-                         str(rng.choice(["Cow", "Pig"])), 10.0] for _ in range(4)]
+                         str(rng.choice(["Cow", "Pig", "Sheep", "Chicken", "Rabbit"])), 10.0]
+                        for _ in range(4)]
         self.items = []
         self.break_progress = 0
         self.use_progress = 0
@@ -103,6 +105,8 @@ class MockSurviveEnv:
         self.yaw = (self.yaw + float(cam[1]) + 180) % 360 - 180
         if self.depth == 0 and (action.get("forward") or action.get("back")):
             sign = 1.0 if action.get("forward") else -0.5
+            if action.get("sneak"):
+                sign *= 0.3
             rad = math.radians(self.yaw)
             self.x += -math.sin(rad) * 0.2 * sign
             self.z += math.cos(rad) * 0.2 * sign
@@ -138,7 +142,10 @@ class MockSurviveEnv:
                     if animal[2] == ray["type"] and self._facing(animal[0], animal[1])[0]:
                         animal[3] -= 4 if self.hand == "wooden_sword" else 2
                         if animal[3] <= 0:
-                            self.items.append([animal[0], animal[1], "beef" if animal[2] == "Cow" else "porkchop"])
+                            drop = {"Cow": "beef", "Pig": "porkchop",
+                                    "Sheep": "mutton", "Chicken": "chicken",
+                                    "Rabbit": "rabbit"}[animal[2]]
+                            self.items.append([animal[0], animal[1], drop])
                             self.animals.remove(animal)
                         break
             else:
@@ -173,15 +180,18 @@ class MockSurviveEnv:
                 self.inv["furnace"] -= 1
                 self.furnace = (self.x, self.z)
             smelt = action.get("nearbySmelt", "none")
-            if smelt in ("cooked_beef", "cooked_porkchop") and self.furnace is not None \
+            raw_to_cooked = {"beef": "cooked_beef", "porkchop": "cooked_porkchop",
+                             "mutton": "cooked_mutton", "chicken": "cooked_chicken",
+                             "rabbit": "cooked_rabbit"}
+            if smelt in raw_to_cooked.values() and self.furnace is not None \
                     and math.hypot(self.furnace[0] - self.x, self.furnace[1] - self.z) < 4:
-                raw = "beef" if smelt == "cooked_beef" else "porkchop"
+                raw = next(r for r, c in raw_to_cooked.items() if c == smelt)
                 fuel = next((f for f in ("coal", "planks", "log") if self.inv[f] > 0), None)
                 if self.inv[raw] > 0 and fuel:
                     self.inv[raw] -= 1
                     self.inv[fuel] -= 1
                     self.inv[smelt] += 1
-        if action.get("use") and self.hand in ("beef", "porkchop") and self.inv[self.hand] > 0 and self.food < 20:
+        if action.get("use") and self.hand in MEAT_ITEMS and self.inv[self.hand] > 0 and self.food < 20:
             self.use_progress += 1
             if self.use_progress >= 32:
                 self.use_progress = 0

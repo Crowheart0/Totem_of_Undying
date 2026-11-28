@@ -225,7 +225,7 @@ legend(document.getElementById('legend'),series);
 const marks=[];T.forEach(r=>(r.newly||[]).forEach(k=>marks.push({x:r.ticks,label:k})));
 function nearestIndex(tick){let b=0;T.forEach((r,j)=>{if(Math.abs(r.ticks-tick)<Math.abs(T[b].ticks-tick))b=j;});return b;}
 const chart=lineChart(document.getElementById('chart'),series,{xLabel:'刻',yMax:20,yMin:0,height:220,markers:marks,
- onClick:t=>show(nearestIndex(t))});
+ directLabels:false,onClick:t=>show(nearestIndex(t))});
 const done={};
 function show(j){i=Math.max(0,Math.min(F.length-1,j));const r=T[i];img.src=F[i];slider.value=i;
  chart.setCursor(r.ticks);
@@ -314,7 +314,8 @@ DASH_SCRIPT = r"""
 const runs=DATA.runs,tasks=DATA.tasks;const color=i=>cssVar(SERIES[i%8]);
 const runSeries=key=>runs.map((r,i)=>({name:r.name,color:color(i),points:r.metrics.map(m=>[m.ticks,key(m)])}));
 legend(document.getElementById('legend-main'),runs.map((r,i)=>({name:r.name,color:color(i)})));
-lineChart(document.getElementById('c-score'),runSeries(m=>m.mean_score),{xLabel:'环境刻',yMax:100,yMin:0,height:240});
+lineChart(document.getElementById('c-score'),runSeries(m=>m.mean_score),
+ {xLabel:'环境刻',yMax:100,yMin:0,height:240,directLabels:false});
 const sm=document.getElementById('smalls');
 const smHosts=tasks.map(t=>{const c=document.createElement('div');c.className='card';const h=document.createElement('h3');h.textContent=t.title+'  成功率';
  const d=document.createElement('div');c.append(h,d);sm.appendChild(c);return [t,d];});
@@ -348,8 +349,17 @@ def _read_jsonl(path, limit=None):
 
 
 def render_dashboard(run_dirs, out_path, title="MineRL 生存一天 · 训练看板", eval_files=()):
+    normalized = [os.path.normpath(path) for path in run_dirs]
+    if len(set(normalized)) != len(normalized):
+        raise ValueError("Dashboard run directories must be unique")
+    parts = [path.split(os.sep) for path in normalized]
+    depth = 1
+    labels = [path[-1] for path in parts]
+    while len(set(labels)) != len(labels):
+        depth += 1
+        labels = [os.path.join(*path[-depth:]) for path in parts]
     runs = []
-    for run_dir in run_dirs:
+    for run_dir, label in zip(run_dirs, labels):
         metrics = _read_jsonl(os.path.join(run_dir, "metrics.jsonl"))
         slim = [{"ticks": m["ticks"], "mean_score": m.get("mean_score", 0), "tasks": m.get("tasks", {}),
                  "curriculum": m.get("curriculum") if j == len(metrics) - 1 else None,
@@ -360,7 +370,7 @@ def render_dashboard(run_dirs, out_path, title="MineRL 生存一天 · 训练看
             with open(cfg_path) as handle:
                 cfg = json.load(handle)
         replays = sorted(glob.glob(os.path.join(run_dir, "replays", "*.html")))
-        runs.append({"name": os.path.basename(os.path.normpath(run_dir)), "metrics": slim, "cfg": cfg,
+        runs.append({"name": label, "metrics": slim, "cfg": cfg,
                      "replays": [os.path.relpath(p, os.path.dirname(out_path)) for p in replays][-12:],
                      "dir": run_dir})
     present = {name for run in runs for m in run["metrics"] for name in (m.get("tasks") or {})}
@@ -389,13 +399,15 @@ def render_dashboard(run_dirs, out_path, title="MineRL 生存一天 · 训练看
     for path in eval_files:
         with open(path, encoding="utf-8") as handle:
             report = json.load(handle)
+        if "episodes" not in report or "median_survival_steps" not in report:
+            continue  # 目录里也可能有断点清单或技能评测报告
         eval_html += _eval_card(report, os.path.basename(path))
     tops = sorted(runs, key=lambda r: -(r["metrics"][-1]["mean_score"] if r["metrics"] else 0))
     best = tops[0] if tops else None
     stat_html = ""
     if best and best["metrics"]:
         last = best["metrics"][-1]
-        stat_html = (f"<div class='stats'><div class='stat'><b>{len(runs)}</b><span>并行参数组</span></div>"
+        stat_html = (f"<div class='stats'><div class='stat'><b>{len(runs)}</b><span>训练组</span></div>"
                      f"<div class='stat'><b>{best['name']}</b><span>当前最好</span></div>"
                      f"<div class='stat'><b>{last['mean_score']:.1f}</b><span>最好组平均任务分</span></div>"
                      f"<div class='stat'><b>{sum(r['metrics'][-1]['ticks'] for r in runs if r['metrics']):,}</b>"
@@ -410,6 +422,7 @@ def render_dashboard(run_dirs, out_path, title="MineRL 生存一天 · 训练看
 <h2>课程</h2><div class='grid3' id='curr'></div>
 <h2>回放</h2><div class='grid3'>{replay_links}</div>
 <h2>任务系列得分表</h2>{score_tables_html_fragment()}"""
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as handle:
         handle.write(_page(title, body, {"runs": runs, "tasks": tasks}, DASH_SCRIPT))
     return out_path
@@ -418,14 +431,14 @@ def render_dashboard(run_dirs, out_path, title="MineRL 生存一天 · 训练看
 def _eval_card(report, name):
     rows = "".join(
         f"<tr><td class='num'>{e['seed']}</td><td class='num'>{e['survival_steps']}</td>"
-        f"<td>{'<span class=ok>是</span>' if e['survived_day'] else '否'}</td><td class='num'>{e.get('life')}</td>"
+        f"<td>{'<span class=ok>是</span>' if e.get('completed_day', e.get('survived_day')) else '否'}</td><td class='num'>{e.get('life')}</td>"
         f"<td class='num'>{e.get('food')}</td><td>{DEATH_CAUSE_TEXT.get(e.get('death_cause'), e.get('death_cause') or '—')}</td></tr>"
         for e in report.get("episodes", []))
     causes = report.get("death_causes") or {}
     cause_text = "，".join(f"{DEATH_CAUSE_TEXT.get(k, k)} {v}" for k, v in causes.items()) or "—"
     return (f"<div class='card' style='margin-bottom:12px'><h3>{name}</h3><div class='stats'>"
             f"<div class='stat'><b>{report.get('median_survival_steps')}</b><span>中位存活步数</span></div>"
-            f"<div class='stat'><b>{report.get('survived_day_count')}/{len(report.get('episodes', []))}</b><span>活过一天</span></div>"
+            f"<div class='stat'><b>{report.get('completed_day_count', report.get('survived_day_count'))}/{len(report.get('episodes', []))}</b><span>活过一天</span></div>"
             f"<div class='stat'><b style='font-size:15px'>{cause_text}</b><span>死因分布</span></div></div>"
             f"<table><tr><th class='num'>种子</th><th class='num'>存活步数</th><th>活过一天</th><th class='num'>生命</th>"
             f"<th class='num'>饥饿</th><th>死因</th></tr>{rows}</table></div>")

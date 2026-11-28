@@ -43,19 +43,27 @@ CODE_NAMES = {0: "other", 1: "air", 2: "log", 3: "leaves", 4: "dirt", 5: "stone"
               6: "coal_ore", 7: "water", 8: "lava", 9: "sand"}
 
 ENTITY_CODES = {
-    "Cow": 1, "Pig": 2, "Sheep": 3, "Chicken": 4,
+    "Cow": 1, "Pig": 2, "Sheep": 3, "Chicken": 4, "Rabbit": 15,
     "Zombie": 5, "Skeleton": 6, "Creeper": 7, "Spider": 8,
     "beef": 9, "porkchop": 10,
+    "mutton": 13, "chicken": 14, "rabbit": 16,
 }
 ENTITY_NAMES = {v: k for k, v in ENTITY_CODES.items()}
 ENTITY_NAMES.update({11: "item", 12: "mob"})
-ANIMALS = ("Cow", "Pig")
-MEAT_DROPS = ("beef", "porkchop")
+ANIMALS = ("Cow", "Pig", "Sheep", "Chicken", "Rabbit")
+MEAT_DROPS = ("beef", "porkchop", "mutton", "chicken", "rabbit")
 HOSTILES = ("Zombie", "Skeleton", "Creeper", "Spider", "mob")
 MAX_ENTITIES = 24
 ENTITY_RANGE = (32, 8, 32)
 
 RAY_HIT = {"none": 0, "block": 1, "entity": 2}
+
+
+def observed_entity_name(entity):
+    """Malmo names dropped entities ``item`` and stores the actual item in ``type``."""
+    if "quantity" in entity and entity.get("type"):
+        return str(entity["type"])
+    return str(entity.get("name", ""))
 
 
 def grid_index(dx, dy, dz):
@@ -193,7 +201,7 @@ def _build_handlers():
             pz = info.get("ZPos", info.get("zpos"))
             rows = []
             for entity in info.get("priv_entities") or []:
-                name = str(entity.get("name", ""))
+                name = observed_entity_name(entity)
                 if px is None or name in ("",) or name.startswith("MineRLAgent"):
                     continue
                 dx = float(entity.get("x", 0)) - px
@@ -231,19 +239,21 @@ def _build_handlers():
     return GridCodes, EntityTable, RayObservation
 
 
-def make_privileged_env(world_seed, action_repeat=8, strip_reward=False):
+def make_privileged_env(world_seed, action_repeat=8, strip_reward=False,
+                        resolution=(64, 64)):
     """训练环境：标准 SurviveDay 规格 + 三个特权观测。包装器原样复用。"""
     from survive_day.constants import MAX_EPISODE_STEPS
-    from survive_day.survive_specs import SurviveDayEnvSpec
+    from survive_day.survive_specs import SurviveDayEnvSpec, require_java8
     from survive_day.wrappers import SurviveDayWrapper
 
+    require_java8()
     grid_cls, entity_cls, ray_cls = _build_handlers()
 
     class PrivilegedSurviveDaySpec(SurviveDayEnvSpec):
         def create_observables(self):
             return super().create_observables() + [grid_cls(), entity_cls(), ray_cls()]
 
-    spec = PrivilegedSurviveDaySpec(world_seed=world_seed)
+    spec = PrivilegedSurviveDaySpec(world_seed=world_seed, resolution=resolution)
     return SurviveDayWrapper(
         spec.make(),
         action_repeat=action_repeat,

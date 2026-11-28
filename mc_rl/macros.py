@@ -77,6 +77,26 @@ def _face_table(state, repeat, key="table_offset"):
     return {"camera": _cam(_aim_pitch(state["pitch"], pitch, 120.0), dyaw, repeat)}
 
 
+def _center_before_dig(state, repeat):
+    """脚底跨在两块地面上时，挖掉其中一块仍不会落下。先慢移离开方块边缘。"""
+    import math
+
+    offsets = []
+    for key in ("x", "z"):
+        frac = state.get(key, 0.5) % 1.0
+        delta = 0.0 if 0.30 <= frac <= 0.70 else 0.5 - frac
+        # 一拍潜行移动约 0.4 格。靠近安全区边界时改向相邻方块，防止来回越过中心。
+        if 0 < abs(delta) < 0.26:
+            delta -= math.copysign(1.0, delta)
+        offsets.append(delta)
+    dx, dz = offsets
+    if dx == 0 and dz == 0:
+        return []
+    yaw = math.degrees(math.atan2(-dx, dz))
+    turn = (yaw - state.get("yaw", 0.0) + 180) % 360 - 180
+    return [{"sneak": 1, "camera": _cam(0.0, turn, repeat)}, {"sneak": 1, "forward": 1}]
+
+
 def expand(name, state, repeat):
     """宏动作 -> 底层动作覆盖列表。每个元素会合进 no_op 再发给环境。"""
     pitch = state["pitch"]
@@ -141,11 +161,12 @@ def expand(name, state, repeat):
     if name == "dig_down":
         # 90 度时射线常打不中脚下，85 度稳定命中。
         first = {"attack": 1, "camera": _cam(_aim_pitch(pitch, 85.0, 120.0), 0.0, repeat)}
-        return [first] + [{"attack": 1}] * 5
+        return _center_before_dig(state, repeat) + [first] + [{"attack": 1}] * 5
     if name == "seal_above":
         # 抬头 70 度对着竖井井壁放泥土；每次再转 90 度，换一面井壁，失败几次也总能封上。
         return [
             {"sneak": 1, "camera": _cam(_aim_pitch(pitch, -70.0, 180.0), 90.0, repeat)},
+            {"sneak": 1}, {"sneak": 1},  # 等待刚挖下的掉落物入包，再单独检测放置消耗
             {"sneak": 1, "place": "dirt" if state.get("dirt", 0) >= 1 else "cobblestone"},
         ]
     if name == "craft_furnace":
@@ -156,7 +177,11 @@ def expand(name, state, repeat):
             {"place": "furnace"},
         ]
     if name == "smelt_meat":
-        item = "cooked_beef" if state.get("beef", 0) >= 1 else "cooked_porkchop"
+        raw_to_cooked = {"beef": "cooked_beef", "porkchop": "cooked_porkchop",
+                         "mutton": "cooked_mutton", "chicken": "cooked_chicken",
+                         "rabbit": "cooked_rabbit"}
+        item = next((cooked for raw, cooked in raw_to_cooked.items()
+                     if state.get(raw, 0) >= 1), "cooked_beef")
         return [_face_table(state, repeat, "furnace_offset"), {"nearbySmelt": item}]
     if name == "place_torch":
         return [
@@ -185,12 +210,12 @@ def action_mask(state):
     off("craft_sword", near and state["planks"] >= 2 and state["stick"] >= 1)
     off("equip_sword", state["wooden_sword"] >= 1 and hand != "wooden_sword")
     off("equip_pickaxe", state["wooden_pickaxe"] >= 1 and hand != "wooden_pickaxe")
-    off("equip_meat", state["meat"] >= 1 and hand not in MEAT_ITEMS)
+    off("equip_meat", state["meat"] >= 1 and (hand not in MEAT_ITEMS or state.get(hand, 0) < 1))
     off("eat", hand in MEAT_ITEMS and state[hand] >= 1 and state["food"] < 20)
     off("seal_above", state["dirt"] >= 1 or state["cobblestone"] >= 1)
     off("place_torch", state["torch"] >= 1)
     off("craft_furnace", near and state["cobblestone"] >= 8)
     off("place_furnace", state["furnace"] >= 1)
     fuel = state["planks"] + state["coal"] + state["log"]
-    off("smelt_meat", state.get("furnace_near", 0.0) > 0.5 and state["beef"] + state["porkchop"] >= 1 and fuel >= 1)
+    off("smelt_meat", state.get("furnace_near", 0.0) > 0.5 and state["raw_meat"] >= 1 and fuel >= 1)
     return mask

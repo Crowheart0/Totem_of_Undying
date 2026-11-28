@@ -10,6 +10,7 @@ from collections import defaultdict
 import numpy as np
 
 from mc_rl.features import MEAT_ITEMS
+from mc_rl.privileged import ANIMALS, MEAT_DROPS
 
 EYE = 1.62
 REACH = 4.0
@@ -248,10 +249,10 @@ class Expert:
         if state["wooden_sword"] >= 1 and state["hand"] != "wooden_sword":
             return "equip_sword"
         entities = (priv or {}).get("entities") or []
-        drops = [e for e in entities if e["name"] in ("beef", "porkchop")]
-        animals = [e for e in entities if e["name"] in ("Cow", "Pig")]
+        drops = [e for e in entities if e["name"] in MEAT_DROPS]
+        animals = [e for e in entities if e["name"] in ANIMALS]
         ray = (priv or {}).get("ray")
-        if ray and ray["hit"] == "entity" and ray["type"] in ("Cow", "Pig") and ray["distance"] <= 3.2:
+        if ray and ray["hit"] == "entity" and ray["type"] in ANIMALS and ray["distance"] <= 3.2:
             return "attack"
         targets = drops or animals
         if not targets:
@@ -275,7 +276,7 @@ class Expert:
             return "equip_meat"
         return "eat"
 
-    def craft_chain(self, state, want_tools=False, want_table_placed=True, tracker=None):
+    def craft_chain(self, state, want_tools=False, want_table_placed=True, tracker=None, sword_first=False):
         placed = tracker is not None and tracker.events.get("table_placed", 0) > 0
         need_planks = 4 + (5 if want_tools else 0) + (2 if state["stick"] < (3 if want_tools else 1) else 0)
         if state["log"] >= 1 and state["planks"] < need_planks:
@@ -293,10 +294,15 @@ class Expert:
                 return "turn_right_big" if self.place_tries % 6 == 0 else "back"
             return "place_table"
         if want_tools and state["table_near"] > 0.5:
-            if state["wooden_sword"] < 1 and state["planks"] >= 2 and state["stick"] >= 1:
-                return "craft_sword"
+            if sword_first:
+                if state["wooden_sword"] < 1 and state["planks"] >= 2 and state["stick"] >= 1:
+                    return "craft_sword"
+                if state["wooden_sword"] >= 1 and state["hand"] != "wooden_sword":
+                    return "equip_sword"
             if state["wooden_pickaxe"] < 1 and state["planks"] >= 3 and state["stick"] >= 2:
                 return "craft_pickaxe"
+            if state["wooden_sword"] < 1 and state["planks"] >= 2 and state["stick"] >= 1:
+                return "craft_sword"
         return None
 
     def shaft_depth(self, state):
@@ -319,9 +325,12 @@ class Expert:
         """原地挖 3 格竖井并封顶。脚下是沙子、石头、水时先走到泥土地上（徒手挖不出能封顶的方块）。"""
         depth = self.shaft_depth(state)
         seal_blocks = state["dirt"] + state["cobblestone"]
+        if state["wooden_pickaxe"] >= 1 and state["hand"] != "wooden_pickaxe":
+            return "equip_pickaxe"
         if depth is None:
             ground = self._ground(priv)
-            if ground is not None and ground != 4 and seal_blocks < 2 and self.ground_search < 40:
+            diggable = ground == 4 or (ground == 5 and state["wooden_pickaxe"] >= 1)
+            if ground is not None and not diggable and seal_blocks < 2 and self.ground_search < 200:
                 self.ground_search += 1
                 return self.wander(state, priv)
             self.shaft_anchor = (state["x"], state["y"], state["z"])
@@ -333,7 +342,8 @@ class Expert:
             if state["food"] < self.eat_below and state["meat"] >= 1:
                 return self.eat(state)
             return "sneak"
-        if depth < 3 or seal_blocks < 1:
+        stone_blocked = self._ground(priv) == 5 and state["wooden_pickaxe"] < 1
+        if (depth < 3 and not (depth >= 2 and stone_blocked)) or seal_blocks < 1:
             return "dig_down"
         self.seal_tries += 1
         if self.seal_tries > 8:
@@ -464,7 +474,7 @@ class Expert:
         if name == "tools":
             if tracker.collected["log"] < 3 and state["wooden_pickaxe"] < 1:
                 return self.chop_toward(state, priv)
-            step = self.craft_chain(state, want_tools=True, tracker=tracker)
+            step = self.craft_chain(state, want_tools=True, tracker=tracker, sword_first=True)
             if step:
                 return step
             if state["wooden_sword"] >= 1 and state["wooden_pickaxe"] >= 1:
@@ -511,4 +521,6 @@ class Expert:
         有用的量：mem.ticks（当前刻）、state["dist"]（离出生点）、priv["nearest_log"/"nearest_animal"]、
         tracker.collected / tracker.events、self.committed（已经挖下去了）。
         """
-        raise NotImplementedError("TODO(学生)：设计老师的生存策略：白天在哪里做什么、什么时候躲、躲在哪里、饿了怎么办")
+        raise NotImplementedError(
+            "TODO(学生)：设计老师的生存策略：白天在哪里做什么、什么时候躲、躲在哪里、饿了怎么办"
+        )

@@ -1,5 +1,7 @@
 # 大作业2：在 Minecraft 里活过一天
 
+> **当前版本 v1.2.0（2026-11-28）**。开始做和提交前请看仓库根目录的 `CHANGELOG.md`，确认你手上的版本、以及有没有需要迁移的地方。提问请注明版本号。
+
 用 MineRL 0.4.4 训练一个智能体，在真实 Minecraft 生存世界里从清晨活到第二天（24000 游戏刻）。你可以用强化学习、模仿学习，或两者结合。
 
 本文件包含环境搭建、任务说明、要写什么代码、怎么训练评测、提交什么、怎么评分。
@@ -15,7 +17,7 @@
 | 系统   | **Linux 或 WSL2**     | minerl 0.4.4 不支持 Windows 原生 Python。Windows 用户走 0.3 节 |
 | CPU  | **至少 4 核，推荐 8 核以上**  | 单个 Minecraft 实例约 3 核；一局约 7–20 分钟，10 种子串行约 70–200 分钟  |
 | 内存   | **至少 8 GB，推荐 16 GB** | 单实例约 2.3 GB；想并行开多个实例就按 2.5 GB/个加                     |
-| GPU  | **不需要**              | PPO/BC 在 CPU 上可跑。GPU 只加速神经网络，不是必需                    |
+| GPU  | **不需要；有则推荐**    | PPO/BC 在 CPU 上可跑；`--device cuda` 加速单个训练进程，多卡 sweep 会按卡排队 |
 | 磁盘   | 至少 10 GB             | minerl 客户端数 GB，权重和录像另计                               |
 | Java | **JDK 8**（必须精确 8）    | 9+ 会导致 Minecraft 1.11.2 启动失败                         |
 
@@ -62,7 +64,7 @@ conda activate mc
 Windows 的盘在 WSL2 里是 `/mnt/c`、`/mnt/d`。把工程放进 WSL 家目录（`~`）而非 `/mnt/c`，否则文件系统性能很差：
 
 ```bash
-cp -r /mnt/d/你的路径/大作业2/release2 ~/mc_hw
+cp -r /mnt/d/课程目录/Homework2-MC ~/mc_hw
 cd ~/mc_hw
 ```
 
@@ -85,7 +87,7 @@ java -version
 
 ### 0.5 安装 minerl 0.4.4
 
-minerl 0.4.4 的 PyPI 源码包有上游构建缺陷（引用了一个已下线的 JitPack 坐标），直接 `pip install minerl==0.4.4` 会卡在 Gradle 报错。**不要从零编译。** 发布包已附带预构建 wheel（`minerl-0.4.4-cp38-cp38-linux_x86_64.whl`，约 538 MB），仅适用于 **Linux x86_64 + Python 3.8**：
+minerl 0.4.4 的 PyPI 源码包有上游构建缺陷（引用了一个已下线的 JitPack 坐标），直接 `pip install minerl==0.4.4` 会卡在 Gradle 报错。**GitHub 学生源码包不包含 MineRL wheel**（约 538 MB 的平台相关二进制不放在源码目录）。课程组必须通过课程文件渠道单独提供 `minerl-0.4.4-cp38-cp38-linux_x86_64.whl`；仅适用于 **Linux x86_64 + Python 3.8**。拿到 wheel 后在其所在路径执行：
 
 ```bash
 # 在工程根目录执行
@@ -99,13 +101,13 @@ sha256sum minerl-0.4.4-cp38-cp38-linux_x86_64.whl
 # 应为 23cc9124b72fcb6641a8666174aabac4b98f73ece37645e16193f272770c205d
 ```
 
-若平台不符（如 ARM、非 Python 3.8），需自己从源码构建：下载 `minerl-0.4.4.tar.gz`，修 `minerl/Malmo/Minecraft/build.gradle` 里失效的 JitPack 坐标（改成可用的本地 Maven 仓库或镜像），再用 `pip install .`。这一步容易卡在 Gradle，优先用配套 wheel。
+若课程渠道没有提供 wheel，或平台不符（如 ARM、非 Python 3.8），此发布包不能直接启动真实 MineRL；请先联系助教确认课程支持的安装方案。自行从源码构建需要下载 `minerl-0.4.4.tar.gz`、修复其失效的 JitPack 坐标并准备兼容的 Java/Gradle 依赖，不属于本作业的预期安装步骤。只有 `mock` 测试不需要 MineRL。
 
 游戏端首次启动会下载 Minecraft 客户端和依赖，可能要十几分钟。之后会缓存。
 
 ### 0.6 修复 NumPy 兼容
 
-mc 环境的 numpy 若是 1.24+，minerl 0.4.4 用到的 `np.bool` / `np.int` / `np.float` 已被删除，真实环境一启动就崩。发布包提供了补丁脚本：
+mc 环境的 numpy 若是 1.24+，minerl 0.4.4 用到的 `np.bool` / `np.int` / `np.float` 已被删除，真实环境一启动就崩。学生包提供了补丁脚本：
 
 ```bash
 python scripts/install_compat.py
@@ -123,12 +125,11 @@ python -m pip install -r requirements.txt
 ### 0.8 验证安装（不启动游戏）
 
 ```bash
-python -m unittest tests.test_survival
-python -m unittest tests.test_mc_rl
+python -m unittest discover -s tests -v
 python scripts/mcrl.py tables
 ```
 
-应看到 `tests.test_survival` 14 项通过，`tests.test_mc_rl` 23 项通过、6 项跳过（共 29 项）。跳过项 = 你未选路线涉及的 TODO + 可选自创任务接口；补全当前路线的 TODO 后，对应测试会自动跑，未选路线继续跳过是正常的。
+应看到测试完成且没有失败。跳过项 = 你未选路线涉及的 TODO + 可选自创任务接口；补全当前路线的 TODO 后，对应测试会自动跑，未选路线继续跳过是正常的。测试会随漏洞修复增加，不要依赖旧版文档中的固定数量。
 
 ### 0.9 验证真实环境
 
@@ -199,13 +200,13 @@ grep -rn "TODO(学生)" --include="*.py" .
 
 ## 三、你要实现什么（5 个 TODO，按路线选做）
 
-| #   | 文件:行                     | 任务       | 必做路线          | 提示                                                                                                       |
+| #   | 文件 / 函数                    | 任务       | 必做路线          | 提示                                                                                                       |
 | --- | ------------------------ | -------- | ------------- | -------------------------------------------------------------------------------------------------------- |
-| 1   | `mc_rl/agents.py:133`    | 白天脚本基线   | 1 / 2 / 3 / 4 | 太阳亮时转向+挥击直到有原木；合成木板、木棍、工作台；然后蹲下。不进食、不打怪、不挖洞                                                              |
-| 2   | `mc_rl/ppo.py:193`       | GAE 优势估计 | 2 / 3         | 按时间倒序，注意 `dones` 截断与最后一步自举价值                                                                             |
-| 3   | `mc_rl/ppo.py:203`       | PPO 损失   | 2 / 3         | 裁剪策略目标 + 价值 MSE − 熵（只对合法动作）+ 可选 BC 交叉熵；单样本 minibatch 不要除以 std                                            |
-| 4   | `mc_rl/imitation.py:193` | BC 单步训练  | 1 / 3         | 带类别权重的交叉熵，梯度裁剪，返回 float 损失                                                                               |
-| 5   | `mc_rl/expert.py:514`    | 老师的生存策略  | 1 / 3         | 白天做什么、何时躲、躲哪里、饿了怎么办。可用 `chop_toward` / `craft_chain` / `hunt` / `eat` / `shelter` / `wander` / `go_home` |
+| 1   | `mc_rl/agents.py` / `DaytimeScript.choose` | 白天脚本基线   | 1 / 2 / 3 / 4 | 太阳亮时转向+挥击直到有原木；合成木板、木棍、工作台；然后蹲下。不进食、不打怪、不挖洞                                                              |
+| 2   | `mc_rl/ppo.py` / `compute_gae` | GAE 优势估计 | 2 / 3         | 按时间倒序，注意 `dones` 截断与最后一步自举价值                                                                             |
+| 3   | `mc_rl/ppo.py` / `ppo_loss` | PPO 损失   | 2 / 3         | 裁剪策略目标 + 价值 MSE - 熵（只对合法动作）+ 可选 BC 交叉熵；单样本 minibatch 不要除以 std                                            |
+| 4   | `mc_rl/imitation.py` / `bc_step` | BC 单步训练  | 1 / 3         | 带类别权重的交叉熵，梯度裁剪，返回 float 损失                                                                               |
+| 5   | `mc_rl/expert.py` / `Expert.survival_strategy` | 老师的生存策略  | 1 / 3         | 白天做什么、何时躲、躲哪里、饿了怎么办。可用 `chop_toward` / `craft_chain` / `hunt` / `eat` / `shelter` / `wander` / `go_home` |
 
 - **路线 1（模仿学习）**：做 1、4、5。
 - **路线 2（纯 PPO）**：做 1、2、3。
@@ -269,7 +270,7 @@ xvfb-run -a python scripts/mcrl.py dagger --run runs/dagger \
 
 ```bash
 xvfb-run -a python scripts/mcrl.py ppo --run runs/ppo --arch mlp \
-    --num-envs 8 --total-ticks 100000 --device cpu
+    --num-envs 8 --total-steps 100000 --max-episodes 100 --device cpu
 ```
 
 `--arch mlp` 表示不看图像、只用向量（作业基础配方）。
@@ -278,7 +279,7 @@ xvfb-run -a python scripts/mcrl.py ppo --run runs/ppo --arch mlp \
 
 ```bash
 xvfb-run -a python scripts/mcrl.py ppo --run runs/dapg \
-    --init runs/dagger/bc.pt --num-envs 8 --total-ticks 100000 \
+    --init runs/dagger/bc.pt --num-envs 8 --total-steps 100000 --max-episodes 100 \
     --bc-coef 0.5 --bc-decay 0.98 --lr 1e-4 --device cpu
 ```
 
@@ -290,10 +291,10 @@ xvfb-run -a python scripts/mcrl.py ppo --run runs/dapg \
 
 ```bash
 python scripts/sweep.py --preset v2 --root runs/sweep \
-    --bc runs/dagger/bc.pt --gpus 0 --num-envs 8 --total-ticks 100000
+    --bc runs/dagger/bc.pt --gpus 0,1,2,3 --num-envs 8 --total-steps 100000
 ```
 
-`--dry-run` 可先打印将要跑的组。预设定义在 `scripts/sweep.py` 的 `PRESETS`。`v2` 有 7 组，按示例同时开 8 个环境会占约 56 个 Minecraft 实例，适合服务器选跑；普通小组把 `--num-envs` 降到 2，或只跑自己需要的单组命令。
+`--dry-run` 可先打印将要跑的组。预设定义在 `scripts/sweep.py` 的 `PRESETS`。`--gpus 0,1,2,3` 表示四个 GPU 槽位：最多四个候选并行，每张卡同一时间只运行一个训练进程，配置多于卡数时自动排队，不会把多个候选意外堆到同一张卡上；`--gpus auto` 会发现当前可见 GPU，纯 CPU 机器可用 `--gpus cpu`。这是多实验并行，不是单模型 DDP；`--num-envs` 是单个训练进程内部的 Minecraft worker 数，仍需按内存调整。
 
 ### 4.4 第 4 步：评测
 
@@ -327,7 +328,7 @@ write_report(report, "policy.json")
 
 你提交的 `submission.py` 必须让上面三行直接可用——详见第五章。此入口在 `survive_day/` 原样保留的评测环境上串行跑 10 个固定种子，单局约 7–20 分钟，全程约 70–200 分钟；不生成回放 HTML，回放由你随作业提交，助教另行核验。
 
-**判定口径**：用 `survival_steps >= 23800` 判定“活过一天”。Malmo 常在 24000 刻前几十刻按时间结束，`survived_day` 字段几乎恒为 `False`，不要用该字段判分。
+**判定口径**：用 `survival_steps >= 23800` 且角色仍存活判定“活过一天”。v1.2.0 起 `completed_day`、`completed_day_count` 和 `survived_day` 都采用这一口径；读取旧版报告时仍应以 `completed_day` 或步数为准。
 
 ### 4.5 第 5 步：可视化
 
@@ -373,6 +374,8 @@ python scripts/mcrl.py dashboard --runs 'runs/sweep/*' \
 - **不要改**：`survive_day/` 和任务规格文件 `mc_rl/tasks.py`；`code/` 只放你实际改过的算法文件。
 
 ### 5.2 `submission.py` 接口约定（关键）
+
+可先在仓库根目录运行 `cp submission_template.py submission.py`，再按所选路线加载模型或实现自定义策略。
 
 助教在**自己的机器**上运行下面三行，不会执行你的训练脚本，也不会改你的源码：
 
@@ -423,12 +426,12 @@ agent = PolicyAgent(model, device="cpu", deterministic=True)
 | 评测会提供                                   | 评测不会提供 / 不允许                        |
 | --------------------------------------- | ----------------------------------- |
 | `observation`：标准观测（`strip_reward=True`） | 特权观测（方块网格、实体、准星）                    |
-| `env.action_space` 和当前 env 对象           | 被改过的 `survive_day/`；训练脚本；助教机器上的绝对路径 |
+| 只含 `action_space`、`action_repeat` 的受限 env 视图 | `step/reset`、世界种子、底层任务对象；被改过的 `survive_day/`；训练脚本；助教机器上的绝对路径 |
 | 每个种子新建一个 env                            | 自动跨种子重置你的内部状态（你要自己按 `env` 身份变化重置）   |
 
 另外注意：
 
-- `env.step()` 返回的 reward 被评测包装器丢掉，恒为 0；策略不能依赖环境奖励，要自己算内在奖励或只用状态输入。
+- 正式接口不向策略暴露 `env.step/reset`，也不会把 reward 传给策略；策略不能依赖环境奖励，要自己算内在奖励或只用状态输入。
 - 每次调用返回的是**底层动作 dict**，必须与 `env.action_space` 兼容。若使用宏动作，展开逻辑放在 agent 内部（可复用 `mc_rl.macros.expand`，也可自己写）。
 - 训练常用 `action_repeat=8`，正式评测默认 `action_repeat=1`。如果策略按“8 刻一决策”设计，要自己按 `getattr(env, "action_repeat", 1)` 补齐节奏。
 - CLI `--agent policy --checkpoint` 只认框架自带的 `ActorCritic + PolicyAgent`。自定义结构请用 `evaluate(agent)` 自测；回放 HTML 由你随包提交，助教另行核验。
@@ -506,13 +509,15 @@ python -c "from submission import agent; print(callable(agent))"
 
 课程分 5 阶段由易到难解锁：前沿阶段成功率 ≥ 0.5、得分均值 ≥ 50，或该阶段每个任务已跑满 12 局，满足其一即进下一阶段。`survive_day` 权重最高（2.0），`torch` 最低（0.3）。
 
+表中的“成功条件”用于成功率和课程统计；默认训练局会继续到全部非“局末”里程碑完成或时长用尽。例如 `hunt` 拿到 1 块肉即记成功，但会继续采到 3 块肉后才提前结束。这保证后续里程碑可训练，不是重复判分。
+
 | #   | 阶段  | 任务                 | 时长    | 成功条件       | 里程碑（得分；括号内为前置）                                                                                                                   |
 | --- | --- | ------------------ | ----- | ---------- | -------------------------------------------------------------------------------------------------------------------------------- |
 | 0   | 0   | 探索 `explore`       | 1600  | 走出 32 格    | dist8(25) → dist16(25,dist8) → dist32(30,dist16) → unhurt(20,dist8,局末)                                                           |
 | 1   | 0   | 采原木 `wood`         | 2400  | 收 3 原木     | log1(40) → log3(35,log1) → log5(25,log3)                                                                                         |
 | 2   | 1   | 基础合成 `craft`       | 3600  | 放下工作台      | log1(10) → log3(10,log1) → planks(15,log1) → stick(15,planks) → table(20,planks) → placed(30,table)                              |
 | 3   | 2   | 木制工具 `tools`       | 6000  | 合成木镐       | log3(10) → table(10,log3) → placed(10,table) → sword(25,placed) → pickaxe(25,placed) → wield(20,sword)                           |
-| 4   | 2   | 狩猎 `hunt`          | 6000  | 得 1 块肉     | meat1(50) → meat3(25,meat1) → healthy(25,meat1,局末)                                                                               |
+| 4   | 2   | 狩猎 `hunt`          | 6000  | 得 1 块肉（牛 / 猪 / 羊 / 鸡 / 兔的生肉熟肉均计入） | meat1(50) → meat3(25,meat1) → healthy(25,meat1,局末)                                                                               |
 | 5   | 2   | 进食 `eat`           | 7200  | 吃下一块肉      | meat1(30) → hold(15,meat1) → ate(35,hold) → fed(20,ate,局末)                                                                       |
 | 6   | 1   | 挖坑封顶 `shelter`     | 2400  | 头顶封住       | dig1(15) → dig2(15,dig1) → dig3(20,dig2) → sealed(30,dig2) → stay(20,sealed)                                                     |
 | 7   | 3   | 日落前庇护 `nightfall`  | 16000 | 入夜前藏好      | log3(5) → table(5,log3) → shelter(35) → dusk(20) → night(35,dusk)                                                                |
@@ -534,7 +539,7 @@ python -c "from submission import agent; print(callable(agent))"
 - 禁止关闭怪物、关闭饥饿、开启创造模式，或在评测时读取任务 XML 以外的游戏内存。
 - 禁止在评测时使用特权观测（方块网格、实体、准星）；特权观测只允许训练老师。
 - 禁止抄袭同学代码。可以讨论思路，不能提交高度相同的源码。
-- 训练预算：策略训练预算为 10 万决策步或 100 局，先到为准（`ticks` 即一次 agent 决策，底层动作由 `action_repeat` 展开）。示范采集、三基线评测和消融评测不计入该预算，但必须在报告里写明实际规模。超预算需在报告里说明。
+- 训练预算：策略训练预算为 10 万决策步或 100 局，先到为准。日志中的 `decision_steps` 才是 agent 决策数；`ticks` 是宏动作展开后的游戏刻数，二者不能混用。CLI 用 `--total-steps 100000 --max-episodes 100` 限制策略预算；示范采集、三基线评测和消融评测不计入该预算，但必须在报告里写明实际规模。超预算需在报告里说明。
 
 ---
 
@@ -554,15 +559,17 @@ python -c "from submission import agent; print(callable(agent))"
 
 **Q：Windows 能直接跑吗？** 不行。minerl 0.4.4 依赖 Linux 版 Minecraft 客户端和 Xvfb，Windows 必须走 WSL2。
 
-**Q：一定要 GPU 吗？** 不。CPU 足够，只是慢一些。
+**Q：一定要 GPU 吗？** 不。CPU 足够，只是慢一些；有 NVIDIA GPU 时可给单个 PPO 进程传 `--device cuda`，多组实验用 `scripts/sweep.py --gpus 0,1,...`，调度器会按 GPU 槽位排队。
 
 **Q：一局要多久？** 真实 Minecraft 单种子约 7–20 分钟（取决于存活时长和 `action_repeat`），10 种子串行约 70–200 分钟；8 并行在 32 核机器上约 10–30 分钟。
 
-**Q：`survived_day` 为什么总是 False？** Malmo 在 24000 刻前几十刻按时间结束，包装器判断的是“达到 24000”，所以字段几乎恒 False。用 `survival_steps >= 23800`。
+**Q：旧报告里的 `survived_day` 为什么总是 False？** v1.1.0 的包装器只认精确达到 24000 步，而 Malmo 常提前几十个 Python 步按游戏时间结束。v1.2.0 已统一为“`survival_steps >= 23800` 且仍存活”，并在报告中提供 `completed_day` / `completed_day_count`；旧报告可按同一规则重算。
 
-**Q：打猎/进食为什么 0 分？** 攻击宏动作已改成“按下-松开”，老师要先做木剑。徒手伤害 1，动物被击退逃跑。照这个改。
+**Q：打猎/进食为什么 0 分？** 攻击宏动作应“按下-松开”，老师要先做木剑。牛、猪、羊、鸡、兔及其对应生肉/熟肉都计入；其他不掉可食用肉的生物不计入。徒手伤害低，动物还会被击退逃跑。
 
 **Q：跑 mock 和真实结果差很多？** 正常。mock 只是替身，用来验证代码逻辑；技能要在真实环境里学。
+
+**Q：画面分辨率能自己定吗？** 可以，而且它不是评分项。训练时加 `--pov-size 128`（48–512，默认 64），评测也要用同一个尺寸。完全自定义策略时，在 `submission.py` 里给 agent 设 `pov_size`：显式写 `(128, 128)` 或 `128` 就按它建环境；设为 `None` 或不写时，评测只会尝试读取 `agent.model.pov_size`，取不到就回退 64。显式尺寸格式错误或超出 48–512 会在启动游戏前报错，不会静默改成 64。正式 JSON 会记录 `pov_size`，报告也须写明。注意维度越大越慢、越吃内存；种子、动作空间、24000 步上限和评分口径都不变。
 
 ---
 

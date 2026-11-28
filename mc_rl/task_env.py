@@ -112,19 +112,28 @@ class TaskEnv:
         raw = None
         done = False
         info = {}
+        executed = 0
+        placed = set()
+        before_step = prev
         for override in expand(macro, prev, self.action_repeat):
             raw, _r, done, info = self.base.step(merge_action(self.no_op, override))
+            executed += 1
+            after_step = snapshot(raw, self.mem)
+            item = override.get("place")
+            if item and after_step.get(item, 0) < before_step.get(item, 0):
+                placed.add(item)
+            before_step = after_step
             if done:
                 break
-        self.mem.ticks = int(info.get("survival_steps", ticks_before + self.action_repeat))
+        self.mem.ticks = int(info.get("survival_steps", ticks_before + executed * self.action_repeat))
         self.mem.decisions += 1
         self.mem.last_macro = macro
         current = snapshot(raw, self.mem)
-        if macro == "place_table" and current["crafting_table"] < prev["crafting_table"]:
+        if macro == "place_table" and "crafting_table" in placed:
             self.mem.place_table(prev)
-        if macro == "place_furnace" and current["furnace"] < prev["furnace"]:
+        if macro == "place_furnace" and "furnace" in placed:
             self.mem.place_furnace(prev)
-        if macro == "seal_above" and (current["dirt"] < prev["dirt"] or current["cobblestone"] < prev["cobblestone"]):
+        if macro == "seal_above" and placed.intersection(("dirt", "cobblestone")):
             self.mem.sealed += 1
         self.mem.observe(current)
         self.state = snapshot(raw, self.mem)
@@ -166,6 +175,7 @@ class TaskEnv:
             seed=int(self.seed) if self.seed is not None else None,
             survival_steps=int(self.mem.ticks),
             decisions=int(self.mem.decisions),
+            full_chain=bool(self.tracker.complete),
             died=bool(died),
             death_cause=classify_death(list(self.history)) if died else None,
             life=float(self.state["life"]),
@@ -196,8 +206,9 @@ def num_actions():
     return NUM_MACROS
 
 
-def make_base_factory(kind="minerl", privileged=True, action_repeat=8, **mock_kwargs):
-    """返回 base_factory(seed)。kind = minerl | mock。"""
+def make_base_factory(kind="minerl", privileged=True, action_repeat=8,
+                      resolution=(64, 64), **mock_kwargs):
+    """返回 base_factory(seed)。kind = minerl | mock。resolution 传画面尺寸。"""
     if kind == "mock":
         from mc_rl.mock_env import MockSurviveEnv
 
@@ -210,11 +221,13 @@ def make_base_factory(kind="minerl", privileged=True, action_repeat=8, **mock_kw
         if privileged:
             from mc_rl.privileged import make_privileged_env
 
-            env = make_privileged_env(seed, action_repeat=action_repeat)
+            env = make_privileged_env(seed, action_repeat=action_repeat,
+                                      resolution=resolution)
         else:
             from survive_day import make_env
 
-            env = make_env(seed, action_repeat=action_repeat, strip_reward=False)
+            env = make_env(seed, action_repeat=action_repeat, strip_reward=False,
+                           resolution=resolution)
         from mc_rl.privileged import set_world_seed
 
         def set_seed(new_seed):

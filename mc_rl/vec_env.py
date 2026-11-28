@@ -29,15 +29,18 @@ def _worker(remote, index, spec):
     from mc_rl.expert import Expert
     from mc_rl.task_env import TaskEnv, make_base_factory
 
+    pov_size = spec.get("pov_size", 64)
     factory = make_base_factory(
         spec.get("kind", "minerl"),
         privileged=spec.get("privileged", True),
         action_repeat=spec.get("action_repeat", 8),
+        resolution=(pov_size, pov_size),
         **spec.get("mock_kwargs", {}),
     )
     expert = Expert(seed=1000 + index) if spec.get("expert", True) else None
     env = TaskEnv(factory, action_repeat=spec.get("action_repeat", 8),
-                  record=False, expert=expert, record_every=spec.get("record_every", 2))
+                  record=False, expert=expert, record_every=spec.get("record_every", 2),
+                  pov_size=pov_size)
     record_next = False
     current = None
     last_obs = None  # 最近一次正常的观测：Minecraft 崩溃时当作截断，用它自举价值

@@ -22,17 +22,29 @@ from mc_rl.tasks import TASKS
 
 
 def collect(vec, policy, steps, tasks, seeds, beta=1.0, device="cpu", seed=0, out_path=None,
-            run_dir=None, log_fn=print, record_first=True, task_weights=None, save_every=600):
+            run_dir=None, log_fn=print, record_first=True, task_weights=None, save_every=600,
+            per_env_tasks=None):
     """每个环境跑 steps 个决策步（异步：谁先回来先给谁发动作），返回数据字典和逐局汇总。
 
     以概率 beta 执行专家动作，否则执行学生动作；标签永远是专家动作。每 save_every 步落盘一次。
     """
     rng = np.random.default_rng(seed)
+    from survive_day.constants import EVAL_SEEDS
+    if not seeds or set(seeds) & set(EVAL_SEEDS):
+        raise ValueError("Demonstration seeds must be disjoint from official evaluation seeds")
     curriculum = Curriculum(tasks, seed=seed, fixed=task_weights or {t: 1.0 for t in tasks})
     n_env = vec.num_envs
-    cur_tasks = [curriculum.sample() for _ in range(n_env)]
-    records = [record_first] + [False] * (n_env - 1)
-    obs_list, labels = vec.reset(cur_tasks, [int(rng.choice(seeds)) for _ in range(n_env)], records)
+    if per_env_tasks is not None and (len(per_env_tasks) != n_env or not set(per_env_tasks) <= set(tasks)):
+        raise ValueError("per_env_tasks must assign one allowed task to each worker")
+    cur_tasks = list(per_env_tasks) if per_env_tasks is not None else [curriculum.sample() for _ in range(n_env)]
+    records = [record_first] * n_env if per_env_tasks is not None else [record_first] + [False] * (n_env - 1)
+    current_seeds = [int(rng.choice(seeds)) for _ in range(n_env)]
+    # 小规模采集也要覆盖固定验证桶，否则长生存轨迹可能直到采集结束都没有验证种子。
+    held_out = [s for s in seeds if s % 20 == 1]
+    training = [s for s in seeds if s % 20 != 1]
+    if n_env >= 2 and held_out and training:
+        current_seeds[0], current_seeds[1] = int(rng.choice(training)), int(rng.choice(held_out))
+    obs_list, labels = vec.reset(cur_tasks, current_seeds, records)
     obs_list = list(obs_list)
     labels = list(labels)
     data = defaultdict(list)
@@ -41,6 +53,7 @@ def collect(vec, policy, steps, tasks, seeds, beta=1.0, device="cpu", seed=0, ou
     record_left = 3 if record_first else 0
     start = time.time()
     total = 0
+    next_seeds = {}
 
     def act(indices):
         batch = as_batch([obs_list[i] for i in indices])
@@ -58,7 +71,11 @@ def collect(vec, policy, steps, tasks, seeds, beta=1.0, device="cpu", seed=0, ou
             data["pov"].append(batch["pov"][j])
             data["mask"].append(batch["mask"][j])
             data["labels"].append(lab[j])
-            vec.step_one(i, actions[j], curriculum.sample(), int(rng.choice(seeds)), i < 2 and rng.random() < 0.15)
+            data["groups"].append(current_seeds[i])
+            next_seeds[i] = int(rng.choice(seeds))
+            next_task = per_env_tasks[i] if per_env_tasks is not None else curriculum.sample()
+            vec.step_one(i, actions[j], next_task, next_seeds[i],
+                         record_first and i < 2 and rng.random() < 0.15)
 
     def dump():
         if not out_path or not data["labels"]:
@@ -79,6 +96,8 @@ def collect(vec, policy, steps, tasks, seeds, beta=1.0, device="cpu", seed=0, ou
             counts[i] += 1
             total += 1
             obs_list[i], labels[i] = obs, label
+            if done:
+                current_seeds[i] = next_seeds[i]
             if done and info.get("episode"):
                 ep = info["episode"]
                 episodes.append(ep)
@@ -110,6 +129,8 @@ def load_demos(paths, drop_tasks=(), drop_from=()):
     drop_idx = [TASK_INDEX[t] for t in drop_tasks]
     drop_from = {os.path.abspath(p) for p in drop_from}
     parts = defaultdict(list)
+    paths = list(dict.fromkeys(os.path.abspath(p) for p in paths))
+    grouped = True
     for path in paths:
         with np.load(path) as data:
             keep = np.ones(len(data["labels"]), dtype=bool)
@@ -117,6 +138,10 @@ def load_demos(paths, drop_tasks=(), drop_from=()):
                 keep = ~np.isin(task_of_vectors(data["vec"]), drop_idx)
             for key in ("vec", "pov", "mask", "labels"):
                 parts[key].append(data[key][keep])
+            if "groups" in data:
+                parts["groups"].append(data["groups"][keep])
+            else:
+                grouped = False
     # 旧版本的示范向量更短、动作更少：在末尾补 0 / False（新增特征和动作都追加在末尾）
     from mc_rl.features import vector_size
     from mc_rl.macros import NUM_MACROS
@@ -126,6 +151,11 @@ def load_demos(paths, drop_tasks=(), drop_from=()):
     for key, fill in (("vec", 0.0), ("mask", False)):
         parts[key] = [np.concatenate([a, np.full((a.shape[0], width[key] - a.shape[1]), fill, dtype=a.dtype)], 1)
                       if a.shape[1] < width[key] else a for a in parts[key]]
+    if not grouped:
+        parts.pop("groups", None)
+    shapes = {a.shape[1:] for a in parts["pov"]}
+    if len(shapes) > 1:
+        raise ValueError("Demonstrations have different image sizes; train each resolution separately")
     return {key: np.concatenate(value) for key, value in parts.items()}
 
 
@@ -137,11 +167,18 @@ def train_bc(data, model=None, arch="cnn", epochs=20, batch_size=256, lr=3e-4, d
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
     keep = data["labels"] >= 0
+    keep &= data["labels"] < NUM_MACROS
+    keep &= data["mask"][np.arange(len(keep)), data["labels"].clip(0, NUM_MACROS - 1)]
     data = {key: value[keep] for key, value in data.items()}
     n = len(data["labels"])
+    if n < 2 or epochs < 1 or not 0 < val_frac < 1:
+        raise ValueError("BC needs at least two valid samples, positive epochs and 0 < val_frac < 1")
     if model is None:
         model = ActorCritic(vector_size(len(TASKS)), NUM_MACROS, arch=arch)
     model = model.to(device)
+    if data["pov"].shape[1] != data["pov"].shape[2]:
+        raise ValueError("Expected square POV images")
+    model.pov_size = int(data["pov"].shape[1])
     # 验证集按连续块划分：相邻帧几乎一样，逐帧随机划分会让验证准确率虚高、选不出真正最好的轮次。
     # 块按固定编号取（每 1/val_frac 块取 1 块）：DAgger 每轮把新数据接在后面，旧数据的验证块保持不变，
     # 热启动的模型不会在“上一轮训练过的验证集”上自我评估。
@@ -154,6 +191,14 @@ def train_bc(data, model=None, arch="cnn", epochs=20, batch_size=256, lr=3e-4, d
     val_idx = np.concatenate([np.arange(s, min(s + block, n)) for s in starts[is_val]])
     train_idx = np.concatenate([np.arange(s, min(s + block, n)) for s in starts[~is_val]]) \
         if (~is_val).any() else val_idx.copy()
+    split = "legacy_contiguous_blocks"
+    if "groups" in data:
+        # 同一世界种子的所有轨迹固定落在一侧；DAgger 追加数据也不改变旧种子的归属。
+        is_val = (data["groups"] % period) == 1
+        if not is_val.any() or is_val.all():
+            raise ValueError(f"Need train and held-out seeds: use seeds with both seed % {period} == 1 and != 1")
+        train_idx, val_idx = np.flatnonzero(~is_val), np.flatnonzero(is_val)
+        split = "world_seed"
     counts = np.bincount(data["labels"][train_idx], minlength=NUM_MACROS).astype(np.float64)
     freq = counts / max(counts.sum(), 1)
     weights = np.where(counts > 0, (1.0 / np.maximum(freq, 1e-6)) ** balance, 0.0)
@@ -172,7 +217,8 @@ def train_bc(data, model=None, arch="cnn", epochs=20, batch_size=256, lr=3e-4, d
             labels = torch.as_tensor(data["labels"][mb], device=device)
             losses.append(bc_step(model, optimizer, obs, labels, class_w))
         acc = evaluate_bc(model, data, val_idx, device)
-        history.append({"epoch": epoch + 1, "loss": float(np.mean(losses)), **acc})
+        history.append({"epoch": epoch + 1, "loss": float(np.mean(losses)), "split": split,
+                        "train_samples": len(train_idx), "val_samples": len(val_idx), **acc})
         log_fn(f"  BC epoch {epoch + 1:3d} loss {np.mean(losses):.3f} val_acc {acc['val_acc']:.3f} "
                f"rare_acc {acc['val_rare_acc']:.3f}")
         # 稀有动作（合成、放置、进食……）才是技能的关键，和总体准确率一起作为选模型的依据
@@ -190,7 +236,10 @@ def train_bc(data, model=None, arch="cnn", epochs=20, batch_size=256, lr=3e-4, d
 
 def bc_step(model, optimizer, obs, labels, class_w, max_grad_norm=1.0):
     """行为克隆的一步：带类别权重的交叉熵（logits 已按动作掩码处理），梯度裁剪，返回损失值。"""
-    raise NotImplementedError("TODO(学生)：logits = model(obs)[0]；带 class_w 的交叉熵；反传、裁剪梯度、更新；返回 float 损失")
+    raise NotImplementedError(
+        "TODO(学生)：logits = model(obs)[0]；带 class_w 的交叉熵；反传、裁剪梯度、更新；"
+        "返回 float 损失"
+    )
 
 
 @torch.no_grad()

@@ -41,6 +41,19 @@ def solution(test):
 
 
 class ScoreTableTest(unittest.TestCase):
+    def test_task_constructor_rejects_duplicate_or_forward_dependencies(self):
+        from mc_rl.tasks import M, Task, dense
+
+        check = lambda _tracker: True
+        with self.assertRaisesRegex(ValueError, "重复"):
+            Task("bad", "bad", "bad", 1,
+                 [M("same", "a", 50, 1, check), M("same", "b", 50, 1, check)],
+                 "same", dense())
+        with self.assertRaisesRegex(ValueError, "必须排在"):
+            Task("bad", "bad", "bad", 1,
+                 [M("second", "b", 50, 1, check, ["first"]), M("first", "a", 50, 1, check)],
+                 "second", dense())
+
     def test_every_table_sums_to_100(self):
         for task in TASKS:
             self.assertAlmostEqual(sum(m.points for m in task.milestones), 100.0, msg=task.name)
@@ -179,6 +192,49 @@ class MacroTest(unittest.TestCase):
 
 
 class TaskEnvTest(unittest.TestCase):
+    def test_every_supported_meat_triggers_hunt_milestone(self):
+        from mc_rl.features import MEAT_ITEMS
+
+        for item in MEAT_ITEMS:
+            base = MockSurviveEnv(seed=0)
+            raw = base.reset()
+            memory = EpisodeMemory()
+            initial = snapshot(raw, memory)
+            memory.observe(initial)
+            tracker = TaskTracker(get_task("hunt"))
+            tracker.start(initial, memory)
+            raw["inventory"][item] = np.array(1)
+            state = snapshot(raw, memory)
+            _reward, newly = tracker.update(state, "noop", 1)
+            self.assertIn("meat1", newly, item)
+
+    def test_hunt_teacher_targets_every_supported_animal(self):
+        from mc_rl.expert import Expert
+        from mc_rl.privileged import ANIMALS
+
+        state = {"wooden_sword": 1, "hand": "wooden_sword"}
+        for animal in ANIMALS:
+            privileged = {"entities": [], "ray": {
+                "hit": "entity", "type": animal, "distance": 2.0,
+            }}
+            self.assertEqual(Expert().hunt(state, privileged), "attack", animal)
+
+    def test_dropped_meat_uses_malmo_item_type_instead_of_generic_name(self):
+        from mc_rl.privileged import ENTITY_CODES, _build_handlers, observed_entity_name
+
+        entity = {"name": "item", "type": "rabbit", "quantity": 1,
+                  "x": 2.0, "y": 0.0, "z": 0.0}
+        self.assertEqual(observed_entity_name(entity), "rabbit")
+        try:
+            _grid, entity_table, _ray = _build_handlers()
+        except ModuleNotFoundError as error:
+            self.skipTest(f"MineRL optional integration test: {error}")
+        table = entity_table().from_hero({
+            "XPos": 0.0, "YPos": 0.0, "ZPos": 0.0,
+            "priv_entities": [entity],
+        })
+        self.assertEqual(int(table[0, 0]), ENTITY_CODES["rabbit"])
+
     def test_observation_shapes(self):
         env = TaskEnv(make_base_factory("mock"))
         obs = env.reset("wood", 0)

@@ -23,6 +23,9 @@ mkdir -p runs/eval
 echo "[0/4] X 服务器（Xdummy :1）"
 bash scripts/start_xserver.sh
 export DISPLAY=:1
+# 兜底：框架 v1.2.0 会校验 DISPLAY 可用性，不可用就自动起 X 服务器——
+# 把 MC_XVFB 指向 Xdummy 包装脚本，避免它起会崩 LWJGL 的真 Xvfb。
+export MC_XVFB="$(pwd)/scripts/xvfb_wrapper.sh"
 
 echo "[1/4] 环境自检（JDK 必须 1.8.x）"
 java -version 2>&1 | head -n 1

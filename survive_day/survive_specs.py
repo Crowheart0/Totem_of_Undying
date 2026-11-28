@@ -4,12 +4,37 @@
 用 handler 拼出 Gym Dict，再由 herobraine 渲染成 Malmo 任务 XML。
 """
 
+from functools import lru_cache
+import re
+import shutil
+import subprocess
 from typing import List
 
-from minerl.herobraine.env_specs.simple_embodiment import SimpleEmbodimentEnvSpec
-from minerl.herobraine.hero import handlers
-from minerl.herobraine.hero.handler import Handler
-from minerl.herobraine.hero.mc import INVERSE_KEYMAP, MS_PER_STEP
+try:
+    from minerl.herobraine.env_specs.simple_embodiment import SimpleEmbodimentEnvSpec
+    from minerl.herobraine.hero import handlers
+    from minerl.herobraine.hero.handler import Handler
+    from minerl.herobraine.hero.mc import INVERSE_KEYMAP, MS_PER_STEP
+except ModuleNotFoundError as error:  # Keep helpers importable when MineRL itself is absent.
+    if error.name != "minerl":
+        raise
+
+    class SimpleEmbodimentEnvSpec:
+        def __init__(self, *args, **kwargs):
+            raise ModuleNotFoundError("MineRL 0.4.4 is required to start the real environment")
+
+    class _MissingHandlers:
+        class DefaultWorldGenerator:
+            def __init__(self, *args, **kwargs):
+                raise ModuleNotFoundError("MineRL 0.4.4 is required to start the real environment")
+
+        def __getattr__(self, name):
+            raise ModuleNotFoundError("MineRL 0.4.4 is required to start the real environment")
+
+    handlers = _MissingHandlers()
+    Handler = object
+    INVERSE_KEYMAP = {"use": "use"}
+    MS_PER_STEP = 50
 
 from survive_day.constants import (
     CRAFT_ITEMS,
@@ -31,6 +56,29 @@ if MS_PER_STEP != EXPECTED_MS_PER_STEP:
         "本作业只支持 minerl 0.4.4：MS_PER_STEP 应为 "
         f"{EXPECTED_MS_PER_STEP}，当前是 {MS_PER_STEP}。"
     )
+
+
+def _java_major(version_output):
+    match = re.search(r'version "(\d+)(?:\.(\d+))?', version_output)
+    if match is None:
+        return None
+    first, second = int(match.group(1)), match.group(2)
+    return int(second) if first == 1 and second is not None else first
+
+
+@lru_cache(maxsize=1)
+def require_java8():
+    """Fail before MineRL's slow retry loop when PATH does not resolve to Java 8."""
+    executable = shutil.which("java")
+    if executable is None:
+        raise RuntimeError("找不到 java；请安装 JDK 8 并设置 JAVA_HOME/PATH")
+    result = subprocess.run([executable, "-version"], stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, check=False)
+    output = result.stdout.strip()
+    if result.returncode != 0 or _java_major(output) != 8:
+        first_line = output.splitlines()[0] if output else "无版本输出"
+        raise RuntimeError(f"MineRL 0.4.4 必须使用 Java 8；当前 {executable}: {first_line}")
+    return executable
 
 
 class SeededWorldGenerator(handlers.DefaultWorldGenerator):
@@ -133,14 +181,40 @@ class SurviveDayEnvSpec(SimpleEmbodimentEnvSpec):
         )
 
 
-def make_env(world_seed, action_repeat=1, strip_reward=False):
+def normalize_resolution(value, default=64):
+    """把显式尺寸 / 自动检测结果归一成 (width, height)。
+
+    接受 128 或 (128, 128) 或 [128, 96]；None / 空串 -> 默认 64。
+    显式声明非法时立即报错，避免静默回退后与训练输入尺寸不一致。
+    """
+    if value is None or value == "":
+        return (default, default)
+    try:
+        if isinstance(value, (int, float)):
+            width = height = int(value)
+        else:
+            pair = tuple(value)
+            if len(pair) != 2:
+                raise ValueError
+            width, height = int(pair[0]), int(pair[1])
+    except (TypeError, ValueError):
+        raise ValueError("pov_size must be an integer or a (width, height) pair") from None
+    if width < 48 or height < 48 or width > 512 or height > 512:
+        raise ValueError("pov_size dimensions must be between 48 and 512")
+    return (width, height)
+
+
+def make_env(world_seed, action_repeat=1, strip_reward=False, resolution=(64, 64)):
     """创建一个带死亡判定和存活奖励的环境。
 
     直接用 EnvSpec.make()，不经过 gym.make 的 TimeLimit。
     24000 刻的限制由 Malmo 的 ServerQuitFromTimeUp 和包装器共同保证。
     每个种子单独构造规格，因为世界生成器在规格初始化时就把种子写进 XML。
+    resolution 默认 64×64；显式声明用 normalize_resolution 归一化。
     """
-    spec = SurviveDayEnvSpec(world_seed=world_seed)
+    require_java8()
+    size = normalize_resolution(resolution)
+    spec = SurviveDayEnvSpec(world_seed=world_seed, resolution=size)
     env = spec.make()
     return SurviveDayWrapper(
         env,

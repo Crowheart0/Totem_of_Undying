@@ -10,19 +10,27 @@ import numpy as np
 
 from survive_day.constants import INVENTORY_ITEMS, MAX_EPISODE_STEPS
 
-HAND_ITEMS = (
-    "air",
-    "wooden_pickaxe",
-    "wooden_sword",
-    "torch",
-    "beef",
-    "porkchop",
-    "cooked_beef",
-    "cooked_porkchop",
-    "other",
+# 向量布局冻结的第一版背包/主手列表：新增物品只追加到完整向量末尾，
+# 老 checkpoint 的每一列语义都不变。INVENTORY_ITEMS 本身随观测规格扩展，
+# 由 snapshot 读观测用；这里两份列表刻意分开。
+VECTOR_INVENTORY_ITEMS = (
+    "log", "planks", "stick", "crafting_table", "wooden_pickaxe",
+    "wooden_sword", "dirt", "cobblestone", "coal", "torch", "furnace",
+    "beef", "porkchop", "cooked_beef", "cooked_porkchop",
+)
+VECTOR_HAND_ITEMS = (
+    "air", "wooden_pickaxe", "wooden_sword", "torch",
+    "beef", "porkchop", "cooked_beef", "cooked_porkchop", "other",
 )
 
-MEAT_ITEMS = ("cooked_beef", "cooked_porkchop", "beef", "porkchop")
+# 新肉类始终追加，保持旧 checkpoint 的输入列语义不变。
+APPENDED_MEAT_ITEMS = ("mutton", "chicken", "cooked_mutton", "cooked_chicken",
+                       "rabbit", "cooked_rabbit")
+
+# 判定用列表（手持识别、mask、聚合）：包含所有肉。
+HAND_ITEMS = VECTOR_HAND_ITEMS[:-1] + APPENDED_MEAT_ITEMS + ("other",)
+MEAT_ITEMS = ("cooked_beef", "cooked_porkchop", "cooked_mutton", "cooked_chicken",
+              "cooked_rabbit", "beef", "porkchop", "mutton", "chicken", "rabbit")
 
 
 def _scalar(value, default=0.0):
@@ -163,8 +171,11 @@ def snapshot(observation, memory=None):
     for item in INVENTORY_ITEMS:
         state[item] = _scalar(inventory.get(item), 0.0)
     state["meat"] = sum(state[item] for item in MEAT_ITEMS)
-    state["raw_meat"] = state["beef"] + state["porkchop"]
-    state["cooked"] = state["cooked_beef"] + state["cooked_porkchop"]
+    state["raw_meat"] = sum(state[item] for item in
+                            ("beef", "porkchop", "mutton", "chicken", "rabbit"))
+    state["cooked"] = sum(state[item] for item in
+                          ("cooked_beef", "cooked_porkchop", "cooked_mutton", "cooked_chicken",
+                           "cooked_rabbit"))
     if memory is not None and memory.spawn is not None:
         state["dy"] = state["y"] - memory.spawn[1]
         state["dist"] = math.hypot(state["x"] - memory.spawn[0], state["z"] - memory.spawn[2])
@@ -221,12 +232,19 @@ EXTRA_NAMES = ("home_sin", "home_cos", "home_dist", "xp", "night", "furnace_near
 
 
 def core_vector_size():
-    return len(VECTOR_NAMES) + 2 + len(INVENTORY_ITEMS) + len(HAND_ITEMS) + _task_counts()[0]
+    # 用冻结的第一版列表，保证老 checkpoint 的列语义不变。
+    return (len(VECTOR_NAMES) + 2 + len(VECTOR_INVENTORY_ITEMS) +
+            len(VECTOR_HAND_ITEMS) + _task_counts()[0])
 
 
 def vector_size(num_tasks=None):
-    """完整向量长度（num_tasks 参数只为兼容旧调用，忽略）。"""
-    return core_vector_size() + len(EXTRA_NAMES) + _task_counts()[1]
+    """完整向量长度（num_tasks 参数只为兼容旧调用，忽略）。
+
+    布局：核心 | 扩展特征 | 扩展任务 one-hot | 追加的肉类维度（v1.1.0）。
+    新增维度放在最后，老模型只读前 vec_dim 维，天然兼容。
+    """
+    return (core_vector_size() + len(EXTRA_NAMES) + _task_counts()[1] +
+            len(APPENDED_MEAT_ITEMS))
 
 
 def task_of_vectors(vec):
@@ -246,14 +264,16 @@ def task_of_vectors(vec):
 def vectorize(state, task_index, num_tasks=None):
     """标量观测 -> 约 [-1, 1] 的向量。背包计数用 log1p，避免 64 块泥土压过一根木棍。
 
-    布局：[核心标量][朝向][背包][主手][核心任务 one-hot] | [扩展特征][扩展任务 one-hot]
+    布局：[核心标量][朝向][背包][主手][核心任务 one-hot] | [扩展特征][扩展任务 one-hot] | [追加肉类]
     """
     n_core, n_ext = _task_counts()
     values = [np.clip(state[name] / scale, -4.0, 4.0) for name, scale in VECTOR_NAMES]
     yaw = math.radians(state["yaw"])
     values += [math.sin(yaw), math.cos(yaw)]
-    values += [math.log1p(max(state[item], 0.0)) / 3.0 for item in INVENTORY_ITEMS]
-    values += [1.0 if state["hand"] == item else 0.0 for item in HAND_ITEMS]
+    values += [math.log1p(max(state[item], 0.0)) / 3.0 for item in VECTOR_INVENTORY_ITEMS]
+    # 冻结的主手前缀里，后加的羊/鸡肉仍映射到旧的 other 槽位。
+    frozen_hand = state["hand"] if state["hand"] in VECTOR_HAND_ITEMS else "other"
+    values += [1.0 if frozen_hand == item else 0.0 for item in VECTOR_HAND_ITEMS]
     core = [0.0] * n_core
     if task_index < n_core:
         core[task_index] = 1.0
@@ -271,6 +291,8 @@ def vectorize(state, task_index, num_tasks=None):
     if task_index >= n_core:
         ext[task_index - n_core] = 1.0
     values += ext
+    # v1.1.0 追加：羊/鸡肉计数。放最后，老 checkpoint 的列语义不变。
+    values += [math.log1p(max(state[item], 0.0)) / 3.0 for item in APPENDED_MEAT_ITEMS]
     return np.asarray(values, dtype=np.float32)
 
 
