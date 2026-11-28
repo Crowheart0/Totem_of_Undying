@@ -10,3 +10,4 @@ results/
 release/
 runs/
 weights/
+*.whl
