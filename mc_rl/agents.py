@@ -163,6 +163,7 @@ class DaytimeScript(MacroAgent):
         self.last_log = 0
         self.steps_since_log = 0
         self.walk_left = 0
+        self.safety_actions = 0
 
     def reset(self):
         super().reset()
@@ -170,8 +171,13 @@ class DaytimeScript(MacroAgent):
         self.last_log = 0
         self.steps_since_log = 0
         self.walk_left = 0
+        self.safety_actions = 0
 
     def choose(self, observation, state):
+        # 防溺水守卫：氧气不足说明在往下沉，跳走离开水面（与框架 policy_safe 同款守卫）。
+        if state["air"] < 280:
+            self.safety_actions += 1
+            return "forward_jump"
         # 工作台要 4 木板、木棍要 2 木板，共 6 木板 = 2 根原木，所以凑 2 根再开始合成。
         if state["sun"] > 0.5 and state["log"] < 2:
             if state["log"] > self.last_log:
