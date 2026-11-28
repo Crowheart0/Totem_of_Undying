@@ -153,9 +153,9 @@ class DaytimeScript(MacroAgent):
             if step == 12:
                 return "turn_right"   # 每 13 拍转 15°，缓慢扫一圈
             if self.steps_since_log >= 200:
-                # 约两圈半（≈1600 刻）没砍到新原木：走 6 拍（约 10 格）再转圈
+                # 约一圈半没砍到新原木：直走 12 拍（约 19 格）换位置再扫，重复直到入夜
                 self.steps_since_log = 0
-                self.walk_left = 6
+                self.walk_left = 12
                 return "forward"
             return "chop"             # 连续 12 拍集中挥击
         if state["log"] >= 1 and state["planks"] < 6:
