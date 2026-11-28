@@ -20,6 +20,13 @@ export JAVA_HOME="${JAVA_HOME:-$CONDA_PREFIX}"
 export PATH="$JAVA_HOME/bin:$PATH"
 mkdir -p runs/eval
 
+# 临时目录指到主盘：WSL 的 /tmp 是内存盘（默认仅 RAM 的一半），
+# 每个 Minecraft 实例要在里面复制一份客户端（~300MB），并行跑批很快塞满并报
+# "No space left on device"。TMPDIR 由框架透传给 worker（scripts/mcrl.py）。
+mkdir -p "$HOME/mc_tmp"
+rm -rf "$HOME/mc_tmp"/tmp* 2>/dev/null || true
+export TMPDIR="$HOME/mc_tmp"
+
 echo "[0/4] X 服务器（Xdummy :1）"
 bash scripts/start_xserver.sh
 export DISPLAY=:1

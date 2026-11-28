@@ -46,7 +46,7 @@ def _vec(args, expert=True):
         "display": os.environ.get("DISPLAY"),
         "launch_stagger": 0.0 if args.env == "mock" else args.start_delay,
         "pov_size": int(getattr(args, "pov_size", 64) or 64),
-        "env_vars": {k: os.environ[k] for k in ("JAVA_HOME", "PATH", "MINERL_GRADLE_USER_HOME") if k in os.environ},
+        "env_vars": {k: os.environ[k] for k in ("JAVA_HOME", "PATH", "MINERL_GRADLE_USER_HOME", "TMPDIR") if k in os.environ},
     }
     return SubprocVecEnv(args.num_envs, spec)
 
@@ -209,7 +209,7 @@ def cmd_eval(args):
 
     _display_env(args)
     seeds = EVAL_SEEDS if not args.seeds else tuple(int(s) for s in args.seeds.split(","))
-    env_vars = {k: os.environ[k] for k in ("DISPLAY", "JAVA_HOME", "PATH") if k in os.environ}
+    env_vars = {k: os.environ[k] for k in ("DISPLAY", "JAVA_HOME", "PATH", "TMPDIR") if k in os.environ}
     report = evaluate_parallel(args.agent, args.checkpoint, seeds=seeds, task=args.task,
                                action_repeat=args.action_repeat, workers=args.workers, record=args.record,
                                out_dir=args.run, env_kind=args.env, env_vars=env_vars,
