@@ -125,23 +125,39 @@ class RandomMacroAgent(MacroAgent):
 class DaytimeScript(MacroAgent):
     """作业基线 2：sun > 0.5 时转向+挥击直到有原木；合成木板、木棍、工作台；然后蹲下。
 
-    循环动作：挥击、挥击、右转 15°、前进（前进用来靠近视野外的树）；拿到 2 根原木后
-    依次合成木板、木棍、工作台，之后一直蹲下。不进食、不打怪、不挖洞。
+    循环动作：集中挥击 12 拍（72 攻击刻，徒手砍断一根原木约需 60 刻）→ 右转 15°；
+    约两圈半没砍到新原木就前进 6 拍换位置找树。拿到 2 根原木后依次合成木板、木棍、
+    工作台，之后一直蹲下。不进食、不打怪、不挖洞。
     """
 
     def __init__(self, task="survive_day"):
         super().__init__(task)
         self.turns = 0
+        self.last_log = 0
+        self.steps_since_log = 0
+        self.walk_left = 0
 
     def choose(self, observation, state):
         # 工作台要 4 木板、木棍要 2 木板，共 6 木板 = 2 根原木，所以凑 2 根再开始合成。
         if state["sun"] > 0.5 and state["log"] < 2:
+            if state["log"] > self.last_log:
+                self.last_log = state["log"]
+                self.steps_since_log = 0
+                self.walk_left = 0
+            if self.walk_left > 0:
+                self.walk_left -= 1
+                return "forward"      # 换位置找新树
+            self.steps_since_log += 1
+            step = self.turns % 14
             self.turns += 1
-            if self.turns % 4 == 3:
-                return "forward"      # 靠近视野外的树
-            if self.turns % 4 == 2:
-                return "turn_right"   # 每次 15°，缓慢扫一圈
-            return "chop"             # 挥击砍树
+            if step == 12:
+                return "turn_right"   # 每 13 拍转 15°，缓慢扫一圈
+            if self.steps_since_log >= 200:
+                # 约两圈半（≈1600 刻）没砍到新原木：走 6 拍（约 10 格）再转圈
+                self.steps_since_log = 0
+                self.walk_left = 6
+                return "forward"
+            return "chop"             # 连续 12 拍集中挥击
         if state["log"] >= 1 and state["planks"] < 6:
             return "craft_planks"     # 每次把 1 根原木合成 4 块木板
         if state["planks"] >= 2 and state["stick"] < 4:
