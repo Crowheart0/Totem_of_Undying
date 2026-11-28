@@ -28,21 +28,23 @@
 | `daytime` | 白天脚本（TODO 1）：太阳亮转向+挥击→2 原木→木板/木棍/工作台→蹲下 | 手写规则参照 |
 | `random_macro` | 合法宏动作均匀随机 | 消融对照（零学习） |
 
-**结果（10 固定种子）**
+**结果（10 固定种子，2026-11-28 真实环境实测）**
 
 | 策略 | 中位存活步数 | 活过一天（≥23800） | 死因分布 |
 | --- | --- | --- | --- |
-| noop | 【】 | 【】/10 | 【】 |
-| daytime | 【】 | 【】/10 | 【】 |
-| random_macro | 【】 | 【】/10 | 【】 |
+| noop | 17921.0 | 0/10 | night_monster×9, cave×1 |
+| daytime | 19030.0 | 1/10 | night_monster×3, cave×3, drown×2, other×1 |
+| random_macro | 21524.5 | 4/10 | cave×3, night_monster×2, drown×1 |
 | 学习策略（DAPG） | 【】 | 【】/10 | 【】 |
 
 > 数据来源：`runs/eval/{noop,daytime,random_macro,policy}.json`（`scripts/eval_baselines.sh` 产出，
-> `scripts/aggregate_results.py` 汇总）。判定口径 `survival_steps >= 23800`。
+> `scripts/aggregate_results.py` 汇总）。判定口径 `survival_steps >= 23800`（v1.2.0 `completed_day_count`）。
 
-**白天脚本行为核查**（TODO 1，真实环境 seed 11 实测佐证）：完整走通「原木×2 → 木板 → 木棍 →
-工作台」合成链（`craft_planks×3 / craft_stick×1 / craft_table×1`），存活 23992 刻（`completed_day=true`，
-life 20 / food 20 / 无死因）。白天脚本不进食、不打怪、不挖洞，夜间只蹲下。
+**白天脚本行为核查**（TODO 1，真实环境 10 种子实测）：7/10 种子砍到原木并开始合成，
+4/10 完整走通「原木×2 → 木板 → 木棍 → 工作台」合成链（`craft_table` 达成），1/10 活过一天
+（seed 11：23930 刻，`completed_day=true`，life 20 / food 20）。白天脚本不进食、不打怪、不挖洞，
+夜间只蹲下；主要死因是盲走探索时掉进洞穴/溺水（cave×3、drown×2）——这是「转向+挥击」盲扫基线
+的固有弱点，回放可核查。
 
 **真实环境迭代记录（seed 11）**：
 
