@@ -16,7 +16,7 @@
 
 - [x] **D0+3（11/27）** Linux/WSL2 + Conda + JDK 8 + 真实环境 `reset` 出 `REAL_ENV_RESET_OK`；测试与 `tables` → **M1 验收记录**（✅ 11/28 达成：WSL2 Ubuntu 26.04，JAVA 1.8.0_514，Xdummy 显示方案，mock 65 项测试通过）
 - [x] **D0+5（11/29）** 实现 `agents.py:133` 白天脚本基线：太阳亮转向 + 挥击直到 2 根原木 → 木板 → 木棍 → 工作台 → 蹲下；不进食、不打怪、不挖洞（✅ mock 验证：10/10 种子成功挥击，4/10 走通全合成链；接口测试通过）
-- [x] **D0+7（12/1）** `noop.json` / `daytime.json` / `random_macro.json` 三基线正式结果；配合 B 的 mock PPO 冒烟 → **M2**（✅ 11/28 提前达成：真实环境 10 种子，noop 17921/0-10，daytime 19030/1-10，random_macro 21524/4-10；对比表 `runs/eval/summary_baselines.md`）
+- [x] **D0+7（12/1）** `noop.json` / `daytime.json` / `random_macro.json` 三基线正式结果；配合 B 的 mock PPO 冒烟 → **M2**（✅ 11/28 提前达成：真实环境 10 种子守卫版，noop 17498.5/1-10，daytime 18570.5/3-10，random_macro 23076.5/5-10；对比表 `runs/eval/summary_baselines.md`）
 
 ### 第 2 周：提交入口与三基线正式结果
 
