@@ -47,9 +47,10 @@ ENTITY_CODES = {
     "Zombie": 5, "Skeleton": 6, "Creeper": 7, "Spider": 8,
     "beef": 9, "porkchop": 10,
     "mutton": 13, "chicken": 14, "rabbit": 16,
+    "log": 17, "log2": 17,
 }
 ENTITY_NAMES = {v: k for k, v in ENTITY_CODES.items()}
-ENTITY_NAMES.update({11: "item", 12: "mob"})
+ENTITY_NAMES.update({11: "item", 12: "mob", 17: "log"})
 ANIMALS = ("Cow", "Pig", "Sheep", "Chicken", "Rabbit")
 MEAT_DROPS = ("beef", "porkchop", "mutton", "chicken", "rabbit")
 HOSTILES = ("Zombie", "Skeleton", "Creeper", "Spider", "mob")

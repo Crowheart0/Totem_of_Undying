@@ -11,12 +11,12 @@
 
 ### 第 1 周：BC 单步与老师 v1
 
-- [ ] **D0+4（11/28）** 实现 `imitation.py:193` BC 单步：带类别权重的交叉熵、梯度裁剪、返回 float 损失 → **BC 单步 + mock 单测**
-- [ ] **D0+7（12/1）** 老师 v1：白天 `chop_toward`/`craft_chain`；太阳暗 `shelter`；饿 `eat`；必要时 `wander`/`go_home` → **M2**
+- [x] **D0+4（11/28）** 实现 `imitation.py:193` BC 单步：带类别权重的交叉熵、梯度裁剪、返回 float 损失 → **BC 单步 + mock 单测**
+- [x] **D0+7（12/1）** 老师 v1：白天 `chop_toward`/`craft_chain`；太阳暗 `shelter`；饿 `eat`；必要时 `wander`/`go_home` → **M2**
 
 ### 第 2 周：老师 v2 → BC baseline
 
-- [ ] **D0+11（12/5）** 老师 v2：`hunt` 先做木剑、按下-松开攻击；进食；庇护；回放检查；避免只蹲坑
+- [x] **D0+11（12/5）** 老师 v2：`hunt` 先做木剑、按下-松开攻击；进食；庇护；回放检查；避免只蹲坑
 - [ ] **D0+12（12/6）** 与 B 定稿 BC 损失接口签名（类别权重、返回格式）→ **接口冻结（M3）**
 - [ ] **D0+14（12/8）** demo 采集（`--num-envs 8 --steps 1500`）→ BC 训练 → BC baseline；DAgger 可选（时间富余才做）
 
