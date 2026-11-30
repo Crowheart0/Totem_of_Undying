@@ -357,7 +357,7 @@ def render_dashboard(run_dirs, out_path, title="MineRL 生存一天 · 训练看
     labels = [path[-1] for path in parts]
     while len(set(labels)) != len(labels):
         depth += 1
-        labels = [os.path.join(*path[-depth:]) for path in parts]
+        labels = ["/".join(path[-depth:]) for path in parts]
     runs = []
     for run_dir, label in zip(run_dirs, labels):
         metrics = _read_jsonl(os.path.join(run_dir, "metrics.jsonl"))
