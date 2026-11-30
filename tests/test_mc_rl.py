@@ -341,6 +341,43 @@ class PPOMathTest(unittest.TestCase):
         for key in ("pg_loss", "vf_loss", "entropy", "approx_kl", "clip_frac", "bc_loss"):
             self.assertIn(key, stats)
 
+    def test_ppo_bc_uses_only_valid_labels(self):
+        import math
+        import torch
+
+        from mc_rl.ppo import ppo_loss
+
+        logits = torch.tensor([[0., math.log(3), 10.]] * 5, requires_grad=True)
+        mask = torch.tensor([[True, True, False]] * 5)
+        zero = torch.zeros(5)
+        actions = torch.ones(5, dtype=torch.long)
+        old_logp = torch.full((5,), math.log(3 / 4))
+        labels = torch.tensor([1, 0, -1, 2, 3])
+
+        def loss_for(expert_labels, coefficient):
+            return ppo_loss(logits, zero, mask, actions, old_logp, zero, zero,
+                            expert_labels, 0.2, 0.5, 0.01, coefficient)
+
+        pure, pure_stats = loss_for(labels, 0.0)
+        mixed, mixed_stats = loss_for(labels, 0.5)
+        expected_bc = (math.log(4 / 3) + math.log(4)) / 2
+        self.assertAlmostEqual(float((mixed - pure).detach()), 0.5 * expected_bc, places=6)
+        self.assertAlmostEqual(mixed_stats["bc_loss"], expected_bc, places=6)
+        self.assertEqual(mixed_stats["bc_acc"], 0.5)
+        self.assertAlmostEqual(mixed_stats["bc_valid_frac"], 0.4, places=6)
+        self.assertAlmostEqual(pure_stats["entropy"], -(0.25 * math.log(0.25) + 0.75 * math.log(0.75)), places=6)
+
+        gradient = torch.autograd.grad(mixed - pure, logits)[0]
+        self.assertTrue(torch.all(gradient[:2, :2] != 0))
+        self.assertEqual(torch.count_nonzero(gradient[2:]).item(), 0)
+        self.assertEqual(torch.count_nonzero(gradient[:, 2]).item(), 0)
+
+        all_invalid, invalid_stats = loss_for(torch.tensor([-1, 2, 3, -1, 2]), 0.5)
+        torch.testing.assert_close(all_invalid, pure)
+        for key in ("bc_loss", "bc_acc", "bc_valid_frac"):
+            self.assertNotIn(key, pure_stats)
+            self.assertEqual(invalid_stats[key], 0.0)
+
     def test_best_checkpoint_selection_tracks_survive_day(self):
         from mc_rl.ppo import Curriculum, selection_score
 

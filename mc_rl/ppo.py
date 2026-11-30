@@ -15,6 +15,7 @@ from collections import defaultdict, deque
 import numpy as np
 import torch
 import torch.nn.functional as F
+from torch.distributions import Categorical
 
 from mc_rl.models import ActorCritic, save_checkpoint, to_tensors
 from mc_rl.render import save_replay  # noqa: F401  （旧接口）
@@ -192,23 +193,63 @@ def compute_gae(rewards, values, dones, last_value, gamma, lam):
     rewards = np.asarray(rewards, dtype=np.float32)
     values = np.asarray(values, dtype=np.float32)
     dones = np.asarray(dones, dtype=np.float32)
-    raise NotImplementedError(
-        "TODO(学生)：按时间倒序计算 delta_t = r_t + gamma V(s_{t+1})(1-done_t) - V(s_t)，"
-        "A_t = delta_t + gamma*lambda*(1-done_t)A_{t+1}；returns = A + V"
-    )
+    advantages = np.empty_like(rewards)
+    next_advantage = 0.0
+    next_value = last_value
+    for t in range(len(rewards) - 1, -1, -1):
+        discount = gamma * (1.0 - dones[t])
+        delta = rewards[t] + discount * next_value - values[t]
+        next_advantage = delta + discount * lam * next_advantage
+        advantages[t] = next_advantage
+        next_value = values[t]
+    return advantages, advantages + values
 
 
 def ppo_loss(logits, value, mask, actions, old_logp, adv, ret, labels, clip, vf_coef, ent_coef, bc_coef):
     """PPO 的一个小批量损失。返回 (总损失, 统计字典)。
 
-    logits 已经被掩码处理过（非法动作是很大的负数）；adv 是原始优势（在函数里做标准化）；
-    labels 是专家动作，-1 表示没有标签；bc_coef > 0 时加模仿交叉熵。
-    统计字典至少要有 pg_loss / vf_loss / entropy / approx_kl / clip_frac，有模仿项时加 bc_loss / bc_acc。
+    mask 定义合法动作；adv 是原始优势，批量大于 1 时做标准化。
+    labels 是专家动作，-1 表示没有标签；bc_coef > 0 时只对合法标签计算交叉熵。
+    统计字典含 pg_loss / vf_loss / entropy / approx_kl / clip_frac。
+    bc_coef > 0 时另记 bc_loss / bc_acc / bc_valid_frac。
     """
-    raise NotImplementedError(
-        "TODO(学生)：裁剪策略目标 + 价值 MSE - 熵（只对合法动作）+ 可选 BC 交叉熵；"
-        "小批量只有 1 个样本时不要除以 std"
-    )
+    masked_logits = logits.masked_fill(~mask, -torch.inf)
+    policy = Categorical(logits=masked_logits)
+    if adv.numel() > 1:
+        adv = (adv - adv.mean()) / (adv.std(unbiased=False) + 1e-8)
+
+    log_ratio = policy.log_prob(actions) - old_logp
+    ratio = log_ratio.exp()
+    clipped_ratio = ratio.clamp(1.0 - clip, 1.0 + clip)
+    pg_loss = -torch.minimum(ratio * adv, clipped_ratio * adv).mean()
+    vf_loss = F.mse_loss(value, ret)
+    entropy = policy.entropy().mean()
+    loss = pg_loss + vf_coef * vf_loss - ent_coef * entropy
+
+    with torch.no_grad():
+        stats = {
+            "pg_loss": float(pg_loss),
+            "vf_loss": float(vf_loss),
+            "entropy": float(entropy),
+            "approx_kl": float((torch.expm1(log_ratio) - log_ratio).mean()),
+            "clip_frac": float(((ratio - 1.0).abs() > clip).float().mean()),
+        }
+
+    if bc_coef > 0:
+        num_actions = logits.size(-1)
+        safe_labels = labels.clamp(0, num_actions - 1)
+        legal = mask.gather(1, safe_labels.unsqueeze(1)).squeeze(1)
+        valid = (labels >= 0) & (labels < num_actions) & legal
+        stats.update(bc_loss=0.0, bc_acc=0.0, bc_valid_frac=float(valid.float().mean()))
+        if valid.any():
+            expert_logits = masked_logits[valid]
+            expert_labels = labels[valid]
+            bc_loss = F.cross_entropy(expert_logits, expert_labels)
+            loss = loss + bc_coef * bc_loss
+            stats["bc_loss"] = float(bc_loss.detach())
+            stats["bc_acc"] = float((expert_logits.argmax(dim=-1) == expert_labels).float().mean())
+
+    return loss, stats
 
 
 def ppo_update(model, optimizer, data, cfg, bc_coef, device, value_only=False):
