@@ -9,18 +9,19 @@
 
 ## 任务清单（带 DDL）
 
-> 进度标记：✅ 已完成并本地验证（Windows mock）；⏳ 等待 WSL2 真实环境执行。
+> 进度标记：✅ 已完成（真实环境已验证）；⏳ 待办/依赖队友。
+> **最新状态（11/28）**：M1、M2 均已达成（含框架 v1.2.0 升级、三基线正式结果、Xdummy 环境方案），见 `docs/验收记录.md`。
 
 ### 第 1 周：环境与白天基线
 
-- [ ] **D0+3（11/27）** Linux/WSL2 + Conda + JDK 8（必须精确 8）+ Xvfb；真实环境 `reset` 出 `REAL_ENV_RESET_OK`；跑通 14 项 + 23 项测试和 `mcrl.py tables` → **M1 验收记录**（⏳ 代码已就绪，剩 WSL2 实跑）
+- [x] **D0+3（11/27）** Linux/WSL2 + Conda + JDK 8 + 真实环境 `reset` 出 `REAL_ENV_RESET_OK`；测试与 `tables` → **M1 验收记录**（✅ 11/28 达成：WSL2 Ubuntu 26.04，JAVA 1.8.0_514，Xdummy 显示方案，mock 65 项测试通过）
 - [x] **D0+5（11/29）** 实现 `agents.py:133` 白天脚本基线：太阳亮转向 + 挥击直到 2 根原木 → 木板 → 木棍 → 工作台 → 蹲下；不进食、不打怪、不挖洞（✅ mock 验证：10/10 种子成功挥击，4/10 走通全合成链；接口测试通过）
-- [ ] **D0+7（12/1）** `noop.json` / `daytime.json` / `random_macro.json` 三基线初版；配合 B 的 mock PPO 冒烟 → **M2**（⏳ 跑批脚本 `scripts/eval_baselines.sh` 已就绪，mock 管线已跑通）
+- [x] **D0+7（12/1）** `noop.json` / `daytime.json` / `random_macro.json` 三基线正式结果；配合 B 的 mock PPO 冒烟 → **M2**（✅ 11/28 提前达成：真实环境 10 种子守卫版，noop 17498.5/1-10，daytime 18570.5/3-10，random_macro 23076.5/5-10；对比表 `runs/eval/summary_baselines.md`）
 
 ### 第 2 周：提交入口与三基线正式结果
 
 - [x] **D0+10（12/4）** `submission.py` 骨架：模块级 `agent(observation, env) -> action`；只用 `Path(__file__).parent` 相对路径加载权重；导入无训练副作用（✅ 三行评测自测通过）
-- [ ] **D0+14（12/8）** 三基线正式 10 种子评测（预留 2 个晚上；`--workers` 按机器核数调）+ 死因统计 → 三基线正式 json（⏳ 一键脚本已备好）
+- [x] **D0+14（12/8）** 三基线正式 10 种子评测（✅ 11/28 完成：`scripts/eval_baselines.sh 4` 后台跑批约 1.5 小时）+ 死因统计 → 三基线正式 json
 
 ### 第 3 周：评测流水线与合规
 
@@ -33,9 +34,11 @@
 - [ ] **D0+27（12/21）** 参加彩排（两轮）
 - [ ] **D0+28（12/22）** 小组展示：主讲 4 min（任务与评分 40/40/20、环境、三基线对比、评测口径）
 
-## 报告章节（初稿已完成）
+## 报告章节（初稿已完成，真实数据已填入）
 
-- [x] `docs/report_A.md`：环境与任务 / 三基线 / 评测口径初稿（真实数字待 WSL2 评测后填入 `【】` 占位处）
+- [x] `docs/report_A.md`：环境与任务 / 三基线（真实 10 种子结果 + 每种子明细）/ 评测口径（v1.2.0 `completed_day_count`）；白天脚本迭代记录（v1→v4→v5）已入册
+- [x] `docs/验收记录.md`：M1/M2 验收记录（后续里程碑随进展更新）
+- 回放证据：`runs/eval/replays/eval_daytime_seed11.html`（完整合成链+活过一天那局）
 
 ---
 
