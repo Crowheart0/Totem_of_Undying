@@ -52,6 +52,9 @@ class Expert:
         self.turn_dir = 1
         self.hazard_turns = 0
         self.hazard_cooldown = 0
+        self.swim_escape_steps = 0
+        self.swim_progress_origin = None
+        self.swim_stall_steps = 0
         self.place_tries = 0
         self.mem = None
         self.shaft_anchor = None
@@ -61,6 +64,20 @@ class Expert:
     # ------------------------------------------------------------ 基础动作
     def _turn_towards(self, state, yaw_target):
         diff = wrap(yaw_target - state["yaw"])
+        if abs(diff) >= 40:
+            return "turn_right_big" if diff > 0 else "turn_left_big"
+        if abs(diff) >= 9:
+            return "turn_right" if diff > 0 else "turn_left"
+        return None
+
+    def _scan_towards(self, state, yaw_target, fov_half=55.0):
+        """学生友好转向：目标在视野外时固定顺时针扫描，进入前视野后再按左右精调。
+
+        单帧学生看不到视野外的树/动物，若视野外同时出现左右转标签会导致转向坍缩。
+        """
+        diff = wrap(yaw_target - state["yaw"])
+        if abs(diff) > fov_half:
+            return "turn_right_big"
         if abs(diff) >= 40:
             return "turn_right_big" if diff > 0 else "turn_left_big"
         if abs(diff) >= 9:
@@ -81,13 +98,9 @@ class Expert:
             # 被树叶、泥土、沙子挡住：直接挖开（徒手挖这些很快），石头挖不动就绕。
             if ray and ray["hit"] == "block" and ray["type"] in ("leaves", "dirt", "sand") and ray["distance"] <= 2.0:
                 return "chop"
-            if state["stuck"] >= 3 and state["stuck"] % 4 == 3:
-                return "look_up" if state["pitch"] > -10 else "look_level"
-            # 转身不会移动，stuck 会一直涨；所以每 4 拍转一次，其余时间跳着往前顶。
+            # 每 4 拍固定右大转绕行（不翻转方向、不穿插抬头，避免学生卡住时陷入 look_up 死循环）。
             if state["stuck"] % 4 == 0:
-                if state["stuck"] >= 16:
-                    self.turn_dir = -self.turn_dir
-                return "turn_right_big" if self.turn_dir > 0 else "turn_left_big"
+                return "turn_right_big"
             return "forward_jump"
         return "forward"
 
@@ -118,7 +131,7 @@ class Expert:
         return hazard
 
     def go_home(self, state, mem):
-        """在水里或掉到出生点以下太深：朝出生点方向边跳边走（跳可以游泳、爬坡）。"""
+        """朝出生点方向边跳边走（跳可以游泳、爬坡）。"""
         if mem is None or mem.spawn is None:
             return "forward_jump"
         dx, dz = mem.spawn[0] - state["x"], mem.spawn[2] - state["z"]
@@ -129,38 +142,113 @@ class Expert:
             return "look_level"
         return "forward_jump"
 
+    def swim_ashore(self, state, priv):
+        """水中朝能站立的最近岸边游，找不到岸时继续浮升并向前游。"""
+        from mc_rl.privileged import GRID_CELLS, GRID_MIN, GRID_SHAPE, grid_index
+
+        grid = (priv or {}).get("grid")
+        low_air = state["air"] < 290
+        if grid is None or len(grid) != GRID_CELLS:
+            return "forward_jump" if low_air else None
+        if not low_air and all(grid[grid_index(0, dy, 0)] != 7 for dy in (-1, 0)):
+            self.swim_escape_steps = 0
+            self.swim_progress_origin = None
+            self.swim_stall_steps = 0
+            return None
+        x, z = state["x"], state["z"]
+        origin = self.swim_progress_origin
+        if origin is None or math.hypot(x - origin[0], z - origin[1]) >= 1.5:
+            self.swim_progress_origin = (x, z)
+            self.swim_stall_steps = 0
+        else:
+            self.swim_stall_steps += 1
+        if self.swim_escape_steps:
+            self.swim_escape_steps -= 1
+            return "forward_jump"
+        if state["stuck"] >= 8 or self.swim_stall_steps >= 12:
+            self.swim_stall_steps = 0
+            self.swim_escape_steps = 10
+            return "turn_right_big"
+
+        nx, ny, nz = GRID_SHAPE
+        blocks = np.asarray(grid).reshape(ny, nz, nx)
+        # 岸边需要能站的地面和上方两格空气。
+        shore = np.isin(blocks[:-2], (4, 5, 9)) & (blocks[1:-1] == 1) & (blocks[2:] == 1)
+        if not low_air:
+            # 已能换气时先找能一步跨上的岸边，避免一直跳向两格高的岸壁。
+            shore[1 - GRID_MIN[1]:] = False
+        shore[:, -GRID_MIN[2], -GRID_MIN[0]] = False
+        if shore.any():
+            y, z, x = np.nonzero(shore)
+            dx = x + GRID_MIN[0] + 0.5 - state["x"] % 1
+            dz = z + GRID_MIN[2] + 0.5 - state["z"] % 1
+            dy = y + GRID_MIN[1] + 1
+            best = np.argmin(np.hypot(dx, dz) + np.abs(dy))
+            turn = self._turn_towards(state, math.degrees(math.atan2(-dx[best], dz[best])))
+            if turn:
+                return turn
+        return "forward_jump"
+
     def sprint_jump(self, state, priv):
         if self.in_danger(state) or self._hazard_ahead(state, priv):
             return self.go_home(state, self.mem) if self.in_danger(state) else "turn_right_big"
         if abs(state["pitch"]) > 20:
             return "look_level"
+        if state["stuck"] >= 2:
+            return self._go(state, priv)
         return "sprint_jump"
 
     def in_danger(self, state):
-        return state["air"] < 290 or state["dy"] < -8
+        # 仅缺氧或掉入无天空深洞才算危险；晴天走下海拔较低的山谷不应锁死在 go_home。
+        return state["air"] < 290 or (state["dy"] < -8 and state.get("sky", 1.0) < 0.5)
 
     def wander(self, state, priv=None):
-        """没有目标时的探索：沿一个方向走，躲开水和悬崖，偶尔换方向，撞墙就跳或绕开。"""
+        """没有目标时的探索：沿固定方向稳定扫描、避障、躲水和悬崖（去除随机左右转噪声，便于学生模仿）。"""
         if self.in_danger(state):
             return self.go_home(state, self.mem)
         if abs(state["pitch"]) > 20:
             return "look_level"
         self.wander_steps += 1
         if self._hazard_ahead(state, priv):
-            return "turn_right_big" if self.turn_dir > 0 else "turn_left_big"
-        if self.wander_steps % 150 == 0:
-            self.turn_dir = 1 if self.rng.random() < 0.5 else -1
-            return "turn_right_big" if self.turn_dir > 0 else "turn_left_big"
-        if self.wander_steps % 30 == 0:
-            return "turn_right" if self.rng.random() < 0.5 else "turn_left"
+            return "turn_right_big"
+        if self.wander_steps % 40 == 0:
+            return "turn_right"
         return self._go(state, priv)
 
     # ------------------------------------------------------------ 技能
     def _key(self, state, point):
         return (round(state["x"] + point[0]), round(state["y"] + point[1]), round(state["z"] + point[2]))
 
+    def _pick_up_log(self, state, priv):
+        if state["stuck"] >= 8 or self.in_danger(state):
+            return None
+        drops = [e for e in ((priv or {}).get("entities") or [])
+                 if e["name"] == "log" and -0.8 <= e["dy"] <= 2.5
+                 and math.hypot(e["dx"], e["dz"]) <= REACH]
+        reachable = []
+        for drop in drops:
+            point = (drop["dx"], drop["dy"], drop["dz"])
+            key = ("log_drop", *self._key(state, point))
+            if self.attempts[key] < 12:
+                reachable.append((math.hypot(point[0], point[2]), key, point))
+        if not reachable:
+            return None
+        distance, key, point = min(reachable)
+        self.attempts[key] += 1
+        yaw, _, _ = target_angles(*point)
+        turn = self._scan_towards(state, yaw)
+        if turn:
+            return turn
+        if distance > 1.2 and self._hazard_ahead(state, priv):
+            return None
+        return "look_level" if abs(state["pitch"]) > 20 else self._go(state, priv)
+
     def chop_toward(self, state, priv, kinds=("log",)):
         """走到最近的可达目标方块前，对准并砍。没有进展的目标拉黑，被挡住就砍掉挡路的方块。"""
+        if kinds == ("log",):
+            pickup = self._pick_up_log(state, priv)
+            if pickup:
+                return pickup
         ray = (priv or {}).get("ray")
         if ray and ray["hit"] == "block" and ray["type"] in kinds and ray["distance"] <= REACH:
             self.chops += 1
@@ -185,7 +273,7 @@ class Expert:
         if self.attempts[key] > 30:
             self.blacklist.add(key)
             self.target = None
-            return "turn_left_big" if self.rng.random() < 0.5 else "turn_right_big"
+            return "turn_right_big"
         yaw, pitch, horiz = target_angles(*best)
         if key != self.target:
             self.target, self.best_dist, self.no_progress, self.chops = key, horiz, 0, 0
@@ -196,11 +284,11 @@ class Expert:
         if self.no_progress > 24:
             self.blacklist.add(key)
             self.target = None
-            return "turn_left_big" if self.rng.random() < 0.5 else "turn_right_big"
-        turn = self._turn_towards(state, yaw)
+            return "turn_right_big"
+        turn = self._scan_towards(state, yaw)
         if turn:
             return turn
-        if horiz > 2.4:
+        if horiz > 2.0:
             if abs(state["pitch"]) > 25:
                 return "look_level"
             if state["stuck"] >= 2:
@@ -210,7 +298,7 @@ class Expert:
             if self._hazard_ahead(state, priv):
                 self.blacklist.add(key)
                 self.target = None
-                return "turn_right_big" if self.turn_dir > 0 else "turn_left_big"
+                return "turn_right_big"
             return "forward"
         look = self._pitch_towards(state, pitch)
         if look:
@@ -218,6 +306,8 @@ class Expert:
         self.chops += 1
         if ray and ray["hit"] == "block" and ray["type"] == "leaves":
             return "chop"
+        if kinds == ("log",):
+            return self._go(state, priv)
         return "forward" if self.chops % 5 == 4 else "chop"
 
     def _blocks(self, priv, kinds):
@@ -252,23 +342,24 @@ class Expert:
         drops = [e for e in entities if e["name"] in MEAT_DROPS]
         animals = [e for e in entities if e["name"] in ANIMALS]
         ray = (priv or {}).get("ray")
-        if ray and ray["hit"] == "entity" and ray["type"] in ANIMALS and ray["distance"] <= 3.2:
+        if not drops and ray and ray["hit"] == "entity" and ray["type"] in ANIMALS and ray["distance"] <= 3.2:
             return "attack"
         targets = drops or animals
         if not targets:
             return self.wander(state, priv)
         target = min(targets, key=lambda e: math.hypot(e["dx"], e["dz"]))
         yaw, pitch, horiz = target_angles(target["dx"], target["dy"] + 0.6, target["dz"])
-        turn = self._turn_towards(state, yaw)
+        turn = self._scan_towards(state, yaw)
         if turn:
             return turn
-        if target in drops or horiz > 2.2:
+        distance = math.hypot(horiz, EYE - (target["dy"] + 0.6))
+        if target in drops or distance > 3.2:
             if abs(state["pitch"]) > 30:
                 return "look_level"
             if self._hazard_ahead(state, priv) and horiz > 3:
-                return "turn_right_big" if self.turn_dir > 0 else "turn_left_big"
+                return "turn_right_big"
             return self._go(state, priv)
-        look = self._pitch_towards(state, pitch, tolerance=15)
+        look = self._pitch_towards(state, pitch, tolerance=9)
         return look or "attack"
 
     def eat(self, state):
@@ -325,23 +416,23 @@ class Expert:
         """原地挖 3 格竖井并封顶。脚下是沙子、石头、水时先走到泥土地上（徒手挖不出能封顶的方块）。"""
         depth = self.shaft_depth(state)
         seal_blocks = state["dirt"] + state["cobblestone"]
+        if depth is not None and depth >= 2:
+            self.committed = True
+            if state["sky"] < 0.5 and state["sealed"] >= 1:
+                if state["food"] < self.eat_below and state["meat"] >= 1:
+                    return self.eat(state)
+                return "sneak"
         if state["wooden_pickaxe"] >= 1 and state["hand"] != "wooden_pickaxe":
             return "equip_pickaxe"
         if depth is None:
             ground = self._ground(priv)
             diggable = ground == 4 or (ground == 5 and state["wooden_pickaxe"] >= 1)
-            if ground is not None and not diggable and seal_blocks < 2 and self.ground_search < 200:
+            if ground is not None and not diggable and seal_blocks < 2 and self.ground_search < 60:
                 self.ground_search += 1
                 return self.wander(state, priv)
             self.shaft_anchor = (state["x"], state["y"], state["z"])
             self.seal_tries = 0
             return "dig_down"
-        if depth >= 2:
-            self.committed = True
-        if state["sky"] < 0.5 and depth >= 2 and state["sealed"] >= 1:
-            if state["food"] < self.eat_below and state["meat"] >= 1:
-                return self.eat(state)
-            return "sneak"
         stone_blocked = self._ground(priv) == 5 and state["wooden_pickaxe"] < 1
         if (depth < 3 and not (depth >= 2 and stone_blocked)) or seal_blocks < 1:
             return "dig_down"
@@ -459,9 +550,12 @@ class Expert:
     def act(self, state, priv, mem, tracker):
         name = self.task.name
         self.mem = mem
-        if state["air"] < 290 and name != "shelter":
+        if name in ("hunt", "eat"):
+            swim = self.swim_ashore(state, priv)
+            if swim:
+                return swim
+        if state["air"] < 290 and name not in ("shelter", "nightfall", "survive_day"):
             return self.go_home(state, mem)
-        hungry = state["food"] < self.eat_below and state["meat"] >= 1
         if name == "explore":
             return self.wander(state, priv)
         if name == "wood":
@@ -512,15 +606,50 @@ class Expert:
                 return self.chop_toward(state, priv, kinds=("coal_ore",))
             return "dig_down"
         # nightfall / survive_day
+        hungry = state["food"] < self.eat_below and state["meat"] >= 1
         return self.survival_strategy(state, priv, mem, tracker, hungry)
 
     def survival_strategy(self, state, priv, mem, tracker, hungry):
-        """nightfall / survive_day 两个任务里老师怎么安排这一天，返回宏动作名。
+        """白天采木做工具并储备食物，入夜前停猎挖井封顶。
 
-        可用的技能：chop_toward / craft_chain / hunt / eat / shelter / wander / go_home。
-        有用的量：mem.ticks（当前刻）、state["dist"]（离出生点）、priv["nearest_log"/"nearest_animal"]、
-        tracker.collected / tracker.events、self.committed（已经挖下去了）。
+        尽量基于学生可观测的背包/光照/时钟状态切换阶段，避免依赖隐藏计数器；
+        低海拔开阔地形（dy < -8）不阻断入夜庇护。
         """
-        raise NotImplementedError(
-            "TODO(学生)：设计老师的生存策略：白天在哪里做什么、什么时候躲、躲在哪里、饿了怎么办"
+        swim = self.swim_ashore(state, priv)
+        if swim:
+            return swim
+        if state["air"] < 290 and self.shaft_depth(state) is None:
+            return self.go_home(state, mem)
+        # 挖井后保持庇护流程，直到封顶并留在井里；入夜判断优先级高于低海拔回撤。
+        if self.shaft_anchor is not None or mem.ticks >= self.shelter_tick or state["sun"] < 0.5:
+            return self.shelter(state, tracker, priv)
+        if self.in_danger(state) and self.shaft_depth(state) is None:
+            return self.go_home(state, mem)
+        if hungry:
+            return self.eat(state)
+
+        hunting_time = mem.ticks < self.hunt_until
+        need_sword = hunting_time and state["wooden_sword"] < 1
+        need_tools = state["wooden_pickaxe"] < 1 or need_sword
+        # 用学生可见的背包与工作台状态推算原木等效进度，减少对隐藏 tracker.collected 的依赖。
+        wood_equiv = (
+            state["log"]
+            + state["planks"] / 4.0
+            + state["stick"] / 8.0
+            + state["crafting_table"]
+            + (1.0 if state.get("table_near", 0.0) > 0.5 else 0.0)
+            + state["wooden_sword"]
+            + state["wooden_pickaxe"]
         )
+        if need_tools and wood_equiv < 3.0 and tracker.collected["log"] < 3:
+            return self.chop_toward(state, priv)
+        craft = self.craft_chain(state, want_tools=need_tools, tracker=tracker, sword_first=need_sword)
+        if craft:
+            return craft
+        if not tracker.events.get("table_placed") or (need_tools and state["table_near"] > 0.5):
+            return self.chop_toward(state, priv)
+        if hunting_time and state["wooden_sword"] >= 1 and state["meat"] < 4:
+            return self.hunt(state, priv)
+        if state["dist"] > 24:
+            return self.go_home(state, mem)
+        return self.wander(state, priv)

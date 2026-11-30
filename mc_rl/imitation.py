@@ -13,20 +13,39 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from mc_rl.macros import MACROS, NUM_MACROS
-from mc_rl.models import ActorCritic, to_tensors
+from mc_rl.macros import MACRO_INDEX, MACROS, NUM_MACROS
+from mc_rl.models import ActorCritic, save_checkpoint, to_tensors
 from mc_rl.ppo import Curriculum, parse_seeds
 from mc_rl.render import save_replay
 from mc_rl.task_env import as_batch
 from mc_rl.tasks import TASKS
 
+# 关键技能动作：选模时按宏平均召回率计分，避免被高频 forward / sneak 或单一稀有类绑架。
+SKILL_MACROS = (
+    "forward_jump", "turn_left", "turn_right", "turn_left_big", "turn_right_big",
+    "look_up", "look_down", "attack", "chop",
+    "craft_planks", "craft_stick", "craft_table", "place_table",
+    "craft_pickaxe", "craft_sword", "equip_sword", "equip_pickaxe",
+    "equip_meat", "eat", "dig_down", "seal_above", "place_torch",
+)
+SKILL_MACRO_IDS = frozenset(MACRO_INDEX[name] for name in SKILL_MACROS)
+
+
+def _augment_pov(pov):
+    """轻度亮度/对比度抖动（不做水平翻转，以免破坏左右转标签）。"""
+    b = pov.shape[0]
+    scale = torch.empty((b, 1, 1, 1), device=pov.device, dtype=torch.float32).uniform_(0.88, 1.12)
+    shift = torch.empty((b, 1, 1, 1), device=pov.device, dtype=torch.float32).uniform_(-10.0, 10.0)
+    return (pov.float() * scale + shift).clamp_(0.0, 255.0).to(torch.uint8)
+
 
 def collect(vec, policy, steps, tasks, seeds, beta=1.0, device="cpu", seed=0, out_path=None,
             run_dir=None, log_fn=print, record_first=True, task_weights=None, save_every=600,
-            per_env_tasks=None):
+            per_env_tasks=None, only_success=False):
     """每个环境跑 steps 个决策步（异步：谁先回来先给谁发动作），返回数据字典和逐局汇总。
 
     以概率 beta 执行专家动作，否则执行学生动作；标签永远是专家动作。每 save_every 步落盘一次。
+    only_success=True 时只保留成功结束的完整局轨迹，过滤中途死亡或失败的示范。
     """
     rng = np.random.default_rng(seed)
     from survive_day.constants import EVAL_SEEDS
@@ -48,9 +67,9 @@ def collect(vec, policy, steps, tasks, seeds, beta=1.0, device="cpu", seed=0, ou
     obs_list = list(obs_list)
     labels = list(labels)
     data = defaultdict(list)
+    ep_buf = [defaultdict(list) for _ in range(n_env)]
     episodes = []
     counts = np.zeros(n_env, dtype=np.int64)
-    record_left = 3 if record_first else 0
     start = time.time()
     total = 0
     next_seeds = {}
@@ -67,11 +86,12 @@ def collect(vec, policy, steps, tasks, seeds, beta=1.0, device="cpu", seed=0, ou
             student = lab
         actions = np.where(use_expert & (lab >= 0), lab, student)
         for j, i in enumerate(indices):
-            data["vec"].append(batch["vec"][j])
-            data["pov"].append(batch["pov"][j])
-            data["mask"].append(batch["mask"][j])
-            data["labels"].append(lab[j])
-            data["groups"].append(current_seeds[i])
+            sink = ep_buf[i] if only_success else data
+            sink["vec"].append(batch["vec"][j])
+            sink["pov"].append(batch["pov"][j])
+            sink["mask"].append(batch["mask"][j])
+            sink["labels"].append(lab[j])
+            sink["groups"].append(current_seeds[i])
             next_seeds[i] = int(rng.choice(seeds))
             next_task = per_env_tasks[i] if per_env_tasks is not None else curriculum.sample()
             vec.step_one(i, actions[j], next_task, next_seeds[i],
@@ -98,6 +118,12 @@ def collect(vec, policy, steps, tasks, seeds, beta=1.0, device="cpu", seed=0, ou
             obs_list[i], labels[i] = obs, label
             if done:
                 current_seeds[i] = next_seeds[i]
+                if only_success:
+                    ep = info.get("episode")
+                    if ep and ep.get("success") and not info.get("crash"):
+                        for key, values in ep_buf[i].items():
+                            data[key].extend(values)
+                    ep_buf[i].clear()
             if done and info.get("episode"):
                 ep = info["episode"]
                 episodes.append(ep)
@@ -115,7 +141,7 @@ def collect(vec, policy, steps, tasks, seeds, beta=1.0, device="cpu", seed=0, ou
         if again:
             act(again)
             waiting.update(again)
-    out = {key: np.stack(value) for key, value in data.items()}
+    out = {key: np.stack(value) for key, value in data.items()} if data["labels"] else {}
     dump()
     return out, episodes
 
@@ -160,8 +186,13 @@ def load_demos(paths, drop_tasks=(), drop_from=()):
 
 
 def train_bc(data, model=None, arch="cnn", epochs=20, batch_size=256, lr=3e-4, device="cuda",
-             balance=0.5, log_fn=print, val_frac=0.05, seed=0):
-    """带类别重加权的交叉熵。balance=0 不加权，1 完全按类别频率倒数加权。"""
+             balance=0.5, log_fn=print, val_frac=0.05, seed=0, weight_decay=1e-4,
+             augment=True, sneak_cap=0.15):
+    """带类别重加权的交叉熵。balance=0 不加权，1 完全按类别频率倒数加权。
+
+    训练侧加入 AdamW 权重衰减、余弦退火、轻度亮度/对比度增强和冗余 sneak 降采样，
+    并按总体准确率与关键技能宏平均召回率共同选模，避免选中关键技能召回为 0 的轮次。
+    """
     from mc_rl.features import vector_size
 
     torch.manual_seed(seed)
@@ -199,14 +230,25 @@ def train_bc(data, model=None, arch="cnn", epochs=20, batch_size=256, lr=3e-4, d
             raise ValueError(f"Need train and held-out seeds: use seeds with both seed % {period} == 1 and != 1")
         train_idx, val_idx = np.flatnonzero(~is_val), np.flatnonzero(is_val)
         split = "world_seed"
+    # 仅在训练集上限制封顶后大量重复的 sneak 占比，避免黑屏蹲坑淹没白天技能；验证集保持原样。
+    if sneak_cap is not None and 0.0 < sneak_cap < 1.0:
+        is_sneak = data["labels"][train_idx] == MACRO_INDEX["sneak"]
+        other_idx = train_idx[~is_sneak]
+        sneak_idx = train_idx[is_sneak]
+        if len(other_idx) >= 16:
+            max_sneak = max(1, int(round(len(other_idx) * sneak_cap / (1.0 - sneak_cap))))
+            if len(sneak_idx) > max_sneak:
+                sneak_idx = rng.choice(sneak_idx, size=max_sneak, replace=False)
+                train_idx = np.concatenate([other_idx, sneak_idx])
     counts = np.bincount(data["labels"][train_idx], minlength=NUM_MACROS).astype(np.float64)
     freq = counts / max(counts.sum(), 1)
     weights = np.where(counts > 0, (1.0 / np.maximum(freq, 1e-6)) ** balance, 0.0)
     weights = weights / max((weights * freq).sum(), 1e-8)
     class_w = torch.as_tensor(weights, dtype=torch.float32, device=device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(epochs, 1), eta_min=lr * 0.1)
     history = []
-    best_score, best_state = -1.0, None
+    best_key, best_state = (-1.0, float("-inf")), None
     for epoch in range(epochs):
         model.train()
         rng.shuffle(train_idx)
@@ -214,41 +256,53 @@ def train_bc(data, model=None, arch="cnn", epochs=20, batch_size=256, lr=3e-4, d
         for start in range(0, len(train_idx), batch_size):
             mb = train_idx[start:start + batch_size]
             obs = to_tensors({k: data[k][mb] for k in ("vec", "pov", "mask")}, device)
+            if augment and model.arch == "cnn":
+                obs["pov"] = _augment_pov(obs["pov"])
             labels = torch.as_tensor(data["labels"][mb], device=device)
             losses.append(bc_step(model, optimizer, obs, labels, class_w))
+        scheduler.step()
         acc = evaluate_bc(model, data, val_idx, device)
         history.append({"epoch": epoch + 1, "loss": float(np.mean(losses)), "split": split,
                         "train_samples": len(train_idx), "val_samples": len(val_idx), **acc})
-        log_fn(f"  BC epoch {epoch + 1:3d} loss {np.mean(losses):.3f} val_acc {acc['val_acc']:.3f} "
-               f"rare_acc {acc['val_rare_acc']:.3f}")
-        # 稀有动作（合成、放置、进食……）才是技能的关键，和总体准确率一起作为选模型的依据
-        score = acc["val_acc"] + acc["val_rare_acc"]
-        if score > best_score:
-            best_score = score
+        log_fn(f"  BC epoch {epoch + 1:3d} loss {np.mean(losses):.3f} val_loss {acc['val_loss']:.3f} "
+               f"val_acc {acc['val_acc']:.3f} skill_acc {acc['val_skill_acc']:.3f} rare_acc {acc['val_rare_acc']:.3f}")
+        # 总体准确率与关键技能宏平均召回率共同选模，并列时取更低的验证交叉熵
+        score = 0.4 * acc["val_acc"] + 0.6 * acc["val_skill_acc"]
+        key = (round(score, 6), -acc["val_loss"])
+        if key > best_key:
+            best_key = key
             best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
             history[-1]["best"] = True
     if best_state is not None:
         model.load_state_dict(best_state)
         best = max((h for h in history if h.get("best")), key=lambda h: h["epoch"])
-        log_fn(f"  BC 选用第 {best['epoch']} 轮（val_acc {best['val_acc']:.3f} rare_acc {best['val_rare_acc']:.3f}）")
+        log_fn(f"  BC 选用第 {best['epoch']} 轮（val_acc {best['val_acc']:.3f} "
+               f"skill_acc {best['val_skill_acc']:.3f} rare_acc {best['val_rare_acc']:.3f}）")
     return model, history
 
 
 def bc_step(model, optimizer, obs, labels, class_w, max_grad_norm=1.0):
     """行为克隆的一步：带类别权重的交叉熵（logits 已按动作掩码处理），梯度裁剪，返回损失值。"""
-    raise NotImplementedError(
-        "TODO(学生)：logits = model(obs)[0]；带 class_w 的交叉熵；反传、裁剪梯度、更新；"
-        "返回 float 损失"
-    )
+    optimizer.zero_grad()
+    logits, _ = model(obs)
+    loss = F.cross_entropy(logits, labels, weight=class_w)
+    loss.backward()
+    torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+    optimizer.step()
+    return loss.item()
 
 
 @torch.no_grad()
 def evaluate_bc(model, data, idx, device, batch_size=1024):
     model.eval()
     preds = []
+    loss_sum = 0.0
     for start in range(0, len(idx), batch_size):
         mb = idx[start:start + batch_size]
-        logits, _ = model(to_tensors({k: data[k][mb] for k in ("vec", "pov", "mask")}, device))
+        obs = to_tensors({k: data[k][mb] for k in ("vec", "pov", "mask")}, device)
+        target = torch.as_tensor(data["labels"][mb], device=device)
+        logits, _ = model(obs)
+        loss_sum += float(F.cross_entropy(logits, target, reduction="sum").item())
         preds.append(logits.argmax(-1).cpu().numpy())
     model.train()
     pred = np.concatenate(preds) if preds else np.zeros(0, dtype=np.int64)
@@ -256,19 +310,29 @@ def evaluate_bc(model, data, idx, device, batch_size=1024):
     counts = np.bincount(data["labels"], minlength=NUM_MACROS)
     rare = counts[labels] < 0.02 * len(data["labels"])
     per_class = {}
+    skill_recalls = []
     for cls in np.unique(labels):
         sel = labels == cls
-        per_class[MACROS[cls]] = float((pred[sel] == cls).mean())
+        recall = float((pred[sel] == cls).mean())
+        per_class[MACROS[cls]] = recall
+        if int(cls) in SKILL_MACRO_IDS:
+            skill_recalls.append(recall)
+    macro_acc = float(np.mean(list(per_class.values()))) if per_class else 0.0
+    skill_acc = float(np.mean(skill_recalls)) if skill_recalls else macro_acc
     return {
         "val_acc": float((pred == labels).mean()) if len(labels) else 0.0,
         "val_rare_acc": float((pred[rare] == labels[rare]).mean()) if rare.any() else 1.0,
+        "val_macro_acc": macro_acc,
+        "val_skill_acc": skill_acc,
+        "val_loss": float(loss_sum / max(len(labels), 1)),
         "per_class": per_class,
     }
 
 
 def run_dagger(vec, model, rounds, steps, tasks, seeds, run_dir, device="cuda", epochs=10,
-               beta0=1.0, beta_decay=0.5, demo_paths=(), log_fn=print, task_weights=None, lr=3e-4):
-    """第 0 轮纯专家，之后 beta 每轮乘 beta_decay。数据集累积。"""
+               beta0=1.0, beta_decay=0.5, demo_paths=(), log_fn=print, task_weights=None, lr=3e-4,
+               balance=0.4):
+    """第 0 轮按 beta0 执行专家混合采样，之后 beta 每轮乘 beta_decay。数据集累积。"""
     os.makedirs(run_dir, exist_ok=True)
     paths = list(demo_paths)
     beta = beta0
@@ -281,14 +345,16 @@ def run_dagger(vec, model, rounds, steps, tasks, seeds, run_dir, device="cuda", 
                               task_weights=task_weights)
         paths.append(path)
         data = load_demos(paths)
-        model, bc_hist = train_bc(data, model=model, epochs=epochs, device=device, log_fn=log_fn, lr=lr)
+        model, bc_hist = train_bc(data, model=model, epochs=epochs, device=device, log_fn=log_fn,
+                                  lr=lr, balance=balance)
         summary = summarize_episodes(episodes)
         history.append({"round": k, "beta": beta, "samples": int(len(data["labels"])), "episodes": summary,
                         "bc": next((h for h in reversed(bc_hist) if h.get("best")), bc_hist[-1])})
         with open(os.path.join(run_dir, "dagger_history.json"), "w") as handle:
             json.dump(history, handle, indent=2, ensure_ascii=False)
-        torch.save({"config": model.config(), "state_dict": model.state_dict(), "extra": {"dagger_round": k}},
-                   os.path.join(run_dir, "bc.pt"))
+        save_checkpoint(os.path.join(run_dir, "bc.pt"), model,
+                        {"dagger_round": k, "bc": history[-1]["bc"],
+                         "cfg": {"pov_size": model.pov_size}})
         beta *= beta_decay
     return model, history
 

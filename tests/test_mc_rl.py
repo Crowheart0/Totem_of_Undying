@@ -183,6 +183,10 @@ class MacroTest(unittest.TestCase):
         self.assertAlmostEqual(float(steps[0]["camera"][1]) * 8, -15.0)
         self.assertEqual(len(expand("eat", state, 8)), 5)
 
+    def test_attack_releases_after_press(self):
+        steps = expand("attack", {"pitch": 0.0}, 8)
+        self.assertEqual([step.get("attack", 0) for step in steps], [1, 0])
+
     def test_angles(self):
         yaw, pitch, horiz = target_angles(0.0, 1.62, 3.0)
         self.assertAlmostEqual(yaw, 0.0)
@@ -235,6 +239,25 @@ class TaskEnvTest(unittest.TestCase):
         })
         self.assertEqual(int(table[0, 0]), ENTITY_CODES["rabbit"])
 
+    def test_teacher_picks_up_dropped_log_before_chopping_another_tree(self):
+        from mc_rl.privileged import ENTITY_CODES, observed_entity_name
+
+        entity = {"name": "item", "type": "log2", "quantity": 1}
+        self.assertEqual(ENTITY_CODES[observed_entity_name(entity)], ENTITY_CODES["log"])
+        env = TaskEnv(make_base_factory("mock"), expert=Expert())
+        try:
+            env.reset("wood")
+            env.state.update(yaw=0, pitch=0)
+            env.priv = {
+                "entities": [{"name": "log", "dx": 0.0, "dy": 0.0, "dz": 2.0}],
+                "ray": {"hit": "block", "type": "log", "distance": 3.0},
+            }
+            for _ in range(12):
+                self.assertEqual(MACROS[env.expert_action()], "forward")
+            self.assertEqual(MACROS[env.expert_action()], "chop")
+        finally:
+            env.close()
+
     def test_observation_shapes(self):
         env = TaskEnv(make_base_factory("mock"))
         obs = env.reset("wood", 0)
@@ -260,12 +283,117 @@ class TaskEnvTest(unittest.TestCase):
         episode = info["episode"]
         self.assertGreaterEqual(episode["survival_steps"], 23900, episode)
         self.assertGreaterEqual(episode["score"], 80, episode)
+        milestones = episode["milestones"]
+        self.assertLess(milestones["log1"], milestones["table"])
+        self.assertLess(milestones["table"], milestones["shelter"])
+        self.assertLessEqual(milestones["shelter"], 12600)
+        self.assertIn("fed", milestones)
+        self.assertGreaterEqual(episode["collected"]["meat"], 1)
+        self.assertGreaterEqual(episode["events"]["ate"], 1)
+        attacks = [frame for frame in env.trace if frame["macro"] == "attack"]
+        self.assertTrue(attacks)
+        self.assertTrue(all(frame["hand"] == "wooden_sword" for frame in attacks))
+        self.assertLess(attacks[-1]["ticks"], milestones["shelter"])
+
+    def test_expert_finishes_shelter_and_eats_with_pickaxe_in_inventory(self):
+        env = TaskEnv(make_base_factory("mock"), expert=Expert())
+        try:
+            env.reset("nightfall")
+            env.base.inv["wooden_pickaxe"] = 1
+            env.base.inv["beef"] = 1
+            env.base.hand = "wooden_pickaxe"
+            env.base.food = 10
+            env.step(MACRO_INDEX["noop"])
+            self.assertEqual(MACROS[env.expert_action()], "equip_meat")
+
+            env.state["sun"] = 0.25
+            self.assertEqual(MACROS[env.expert_action()], "dig_down")
+            env.step(MACRO_INDEX["dig_down"])
+            self.assertEqual(env.state["sun"], 1.0)
+            for _ in range(10):
+                if "shelter" in env.tracker.done:
+                    break
+                env.step(env.expert_action())
+            self.assertIn("shelter", env.tracker.done)
+
+            for expected in ("equip_meat", "eat", "sneak"):
+                action = env.expert_action()
+                self.assertEqual(MACROS[action], expected)
+                env.step(action)
+            self.assertEqual(env.tracker.events["ate"], 1)
+            self.assertGreater(env.state["food"], 10)
+        finally:
+            env.close()
+
+    def test_expert_swims_toward_dry_ground(self):
+        from mc_rl.privileged import GRID_CELLS, grid_index
+
+        env = TaskEnv(make_base_factory("mock"), expert=Expert(shelter_tick=0))
+        try:
+            grid = np.full(GRID_CELLS, 7)
+            grid[grid_index(3, -1, 0)] = 4
+            grid[grid_index(3, 0, 0)] = 1
+            grid[grid_index(3, 1, 0)] = 1
+            for task in ("survive_day", "hunt", "eat"):
+                with self.subTest(task=task):
+                    env.reset(task)
+                    env.state.update(yaw=0, air=300)
+                    env.priv = {"grid": grid}
+                    self.assertEqual(MACROS[env.expert_action()], "turn_left_big")
+                    env.state["yaw"] = -90
+                    self.assertEqual(MACROS[env.expert_action()], "forward_jump")
+                    env.state["stuck"] = 8
+                    self.assertEqual(MACROS[env.expert_action()], "turn_right_big")
+                    env.state.update(yaw=-30, stuck=0)
+                    self.assertEqual(MACROS[env.expert_action()], "forward_jump")
+            env.reset("survive_day")
+            env.priv = {"grid": grid}
+            env.state.update(yaw=-90, air=300, stuck=0)
+            start_x = env.state["x"]
+            for offset in range(12):
+                env.state["x"] = start_x + 0.25 * (offset % 2)
+                self.assertEqual(MACROS[env.expert_action()], "forward_jump")
+            self.assertEqual(MACROS[env.expert_action()], "turn_right_big")
+        finally:
+            env.close()
 
     def test_invalid_action_becomes_noop(self):
         env = TaskEnv(make_base_factory("mock"))
         env.reset("craft", 0)
         _obs, _r, _d, info = env.step(MACRO_INDEX["craft_table"])
         self.assertEqual(info["macro"], "noop")
+
+    def test_eat_expert_turns_when_sprint_jumping_is_blocked(self):
+        env = TaskEnv(make_base_factory("mock"), expert=Expert())
+        try:
+            env.reset("eat")
+            env.state.update(meat=1, beef=1, food=20, pitch=0, stuck=0)
+            self.assertEqual(MACROS[env.expert_action()], "sprint_jump")
+            env.state["stuck"] = 4
+            self.assertEqual(MACROS[env.expert_action()], "turn_right_big")
+        finally:
+            env.close()
+
+    def test_expert_shelters_at_night_even_in_low_valley(self):
+        env = TaskEnv(make_base_factory("mock"), expert=Expert())
+        try:
+            env.reset("survive_day")
+            env.mem.ticks = 11000
+            env.state.update(dy=-12.0, sky=1.0, air=300.0, sun=0.6, dirt=4.0)
+            self.assertEqual(MACROS[env.expert_action()], "dig_down")
+        finally:
+            env.close()
+
+    def test_expert_scans_deterministically_for_out_of_fov_tree_and_no_stuck_look_up(self):
+        expert = Expert(seed=0)
+        expert.reset(get_task("wood"))
+        # 视野外左侧目标 (-120°)：固定右大转扫描，避免视野外出现左右转冲突标签
+        self.assertEqual(expert._scan_towards({"yaw": 0.0}, -120.0), "turn_right_big")
+        # 进入前视野左侧 (-25°)：精确左转对准
+        self.assertEqual(expert._scan_towards({"yaw": 0.0}, -25.0), "turn_left")
+        # 卡住时不再穿插 look_up
+        self.assertEqual(expert._go({"stuck": 3, "pitch": 0.0}), "forward_jump")
+        self.assertEqual(expert._go({"stuck": 4, "pitch": 0.0}), "turn_right_big")
 
 
 class MyTaskTest(unittest.TestCase):
@@ -421,6 +549,62 @@ class LearningTest(unittest.TestCase):
             import torch  # noqa: F401
         except ImportError:
             self.skipTest("没有 torch")
+
+    def test_bc_step_weighted_loss_and_clipped_update(self):
+        import math
+
+        import torch
+
+        from mc_rl.imitation import bc_step
+        from mc_rl.models import ActorCritic
+
+        model = ActorCritic(1, 3, arch="mlp", vec_hidden=2)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.5)
+        original_bias = torch.tensor([0.0, math.log(3), math.log(30)])
+        with torch.no_grad():
+            model.pi.weight.zero_()
+            model.pi.bias.copy_(original_bias)
+        model.pi.bias.grad = torch.ones_like(model.pi.bias)
+        obs = {"vec": torch.zeros(2, 1), "mask": torch.tensor([[True, True, False]] * 2)}
+        labels = torch.tensor([0, 1])
+        class_w = torch.tensor([3.0, 1.0, 1.0])
+
+        loss = bc_step(model, optimizer, obs, labels, class_w, max_grad_norm=0.1)
+
+        # 掩码后两种动作的概率为 1/4 和 3/4，未裁剪的偏置梯度为 (-0.5, 0.5, 0)。
+        self.assertIsInstance(loss, float)
+        self.assertAlmostEqual(loss, -(3 * math.log(0.25) + math.log(0.75)) / 4, places=6)
+        expected_grad = torch.tensor([-1.0, 1.0, 0.0]) * (0.1 / math.sqrt(2))
+        torch.testing.assert_close(model.pi.bias.grad, expected_grad, rtol=1e-5, atol=1e-7)
+        torch.testing.assert_close(model.pi.bias, original_bias - 0.5 * expected_grad)
+
+    def test_train_bc_caps_sneak_and_reports_skill_metrics(self):
+        from mc_rl.imitation import train_bc
+        from mc_rl.macros import NUM_MACROS
+
+        n_train_other, n_train_sneak, n_val = 40, 200, 20
+        total = n_train_other + n_train_sneak + n_val
+        vec = np.zeros((total, vector_size(len(TASKS))), dtype=np.float32)
+        pov = np.zeros((total, 64, 64, 3), dtype=np.uint8)
+        mask = np.ones((total, NUM_MACROS), dtype=bool)
+        labels = np.array(
+            [MACRO_INDEX["chop"]] * 20
+            + [MACRO_INDEX["forward"]] * 20
+            + [MACRO_INDEX["sneak"]] * n_train_sneak
+            + [MACRO_INDEX["chop"]] * 10
+            + [MACRO_INDEX["sneak"]] * 10,
+            dtype=np.int64,
+        )
+        groups = np.array([1002] * (n_train_other + n_train_sneak) + [1001] * n_val, dtype=np.int64)
+        data = {"vec": vec, "pov": pov, "mask": mask, "labels": labels, "groups": groups}
+        _model, history = train_bc(data, arch="mlp", epochs=2, device="cpu", log_fn=lambda *_: None,
+                                   sneak_cap=0.15, augment=False)
+        self.assertEqual(history[0]["val_samples"], n_val)
+        # 训练集 40 条非 sneak + 约 7 条 sneak（<= 50），显著少于原始 240 条
+        self.assertLessEqual(history[0]["train_samples"], 50)
+        for key in ("val_acc", "val_rare_acc", "val_macro_acc", "val_skill_acc", "val_loss"):
+            self.assertIn(key, history[-1])
+            self.assertTrue(np.isfinite(history[-1][key]))
 
     @solution
     def test_bc_then_ppo_smoke(self):
