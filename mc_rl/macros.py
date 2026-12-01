@@ -128,7 +128,8 @@ def expand(name, state, repeat):
         # 打生物要“按下-松开”：一直按住只算一次点击（方块才会持续挖）。按 8 刻、松 8 刻 = 一次满蓄力攻击。
         return [{"attack": 1}, {}]
     if name == "chop":
-        return [{"attack": 1}] * 6
+        # 徒手砍断真实原木约需 60 攻击刻；8 拍 = 64 刻，单次 chop 即可砍断原木
+        return [{"attack": 1}] * 8
     if name == "use":
         return [{"use": 1}]
     if name == "sneak":

@@ -187,7 +187,7 @@ def load_demos(paths, drop_tasks=(), drop_from=()):
 
 def train_bc(data, model=None, arch="cnn", epochs=20, batch_size=256, lr=3e-4, device="cuda",
              balance=0.5, log_fn=print, val_frac=0.05, seed=0, weight_decay=1e-4,
-             augment=True, sneak_cap=0.15):
+             augment=True, sneak_cap=0.15, stuck_dropout=0.0):
     """带类别重加权的交叉熵。balance=0 不加权，1 完全按类别频率倒数加权。
 
     训练侧加入 AdamW 权重衰减、余弦退火、轻度亮度/对比度增强和冗余 sneak 降采样，
@@ -256,8 +256,12 @@ def train_bc(data, model=None, arch="cnn", epochs=20, batch_size=256, lr=3e-4, d
         for start in range(0, len(train_idx), batch_size):
             mb = train_idx[start:start + batch_size]
             obs = to_tensors({k: data[k][mb] for k in ("vec", "pov", "mask")}, device)
-            if augment and model.arch == "cnn":
+            if augment and model.pov is not None:
                 obs["pov"] = _augment_pov(obs["pov"])
+            if stuck_dropout > 0.0 and obs["vec"].shape[-1] > 15:
+                drop = torch.rand(obs["vec"].shape[0], device=device) < stuck_dropout
+                obs["vec"] = obs["vec"].clone()
+                obs["vec"][drop, 15] = 0.0
             labels = torch.as_tensor(data["labels"][mb], device=device)
             losses.append(bc_step(model, optimizer, obs, labels, class_w))
         scheduler.step()

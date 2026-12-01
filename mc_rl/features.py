@@ -87,7 +87,6 @@ class EpisodeMemory:
         self.stuck = 0
         self.dig_anchor = None
         self.meals = 0
-        self.last_macro = "noop"
 
     def observe(self, state):
         pos = (state["x"], state["y"], state["z"])
@@ -240,11 +239,11 @@ def core_vector_size():
 def vector_size(num_tasks=None):
     """完整向量长度（num_tasks 参数只为兼容旧调用，忽略）。
 
-    布局：核心 | 扩展特征 | 扩展任务 one-hot | 追加的肉类维度（v1.1.0）。
+    布局：核心 | 扩展特征 | 扩展任务 one-hot | 追加的肉类维度（v1.1.0）| 显式阈值标志（low_air, shelter_time）。
     新增维度放在最后，老模型只读前 vec_dim 维，天然兼容。
     """
     return (core_vector_size() + len(EXTRA_NAMES) + _task_counts()[1] +
-            len(APPENDED_MEAT_ITEMS))
+            len(APPENDED_MEAT_ITEMS) + 2)
 
 
 def task_of_vectors(vec):
@@ -293,6 +292,11 @@ def vectorize(state, task_index, num_tasks=None):
     values += ext
     # v1.1.0 追加：羊/鸡肉计数。放最后，老 checkpoint 的列语义不变。
     values += [math.log1p(max(state[item], 0.0)) / 3.0 for item in APPENDED_MEAT_ITEMS]
+    # exp 追加：显式低空气与入夜避难阈值（不加 last_macro，避免 BC 因果混淆自锁）
+    values += [
+        1.0 if state.get("air", 300.0) < 292.0 else 0.0,
+        1.0 if (ticks >= 10800.0 or state.get("sun", 1.0) < 0.5) else 0.0,
+    ]
     return np.asarray(values, dtype=np.float32)
 
 

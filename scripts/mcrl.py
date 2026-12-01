@@ -317,7 +317,7 @@ def main(argv=None):
     for key in ("gamma", "lam", "clip", "lr", "ent_coef", "vf_coef", "bc_coef", "bc_decay", "bc_min",
                 "curriculum_floor"):
         p.add_argument("--" + key.replace("_", "-"), type=float, default=DEFAULTS[key])
-    p.add_argument("--arch", default=DEFAULTS["arch"], choices=("cnn", "mlp"))
+    p.add_argument("--arch", default=DEFAULTS["arch"], choices=("cnn", "cnn_v2", "mlp"))
     p.add_argument("--staged", type=int, default=1, help="1=按阶段解锁的课程，0=所有任务一起自适应采样")
     p.add_argument("--start-stage", type=int, default=0)
     p.add_argument("--total-steps", type=int, default=DEFAULTS["total_steps"], help="策略决策步上限")

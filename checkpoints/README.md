@@ -6,10 +6,12 @@
 
 | 文件 | 来源 | 推荐用途 | 画面尺寸 | 离线指标（独立验证 3 世界） | 真实诊断（种子 1102/1122，greedy+sampled） | SHA-256 |
 | --- | --- | --- | ---: | --- | --- | --- |
-| `bc_v4_dagger.pt` | BC v4 + 2 轮真实 DAgger（累积 36,565 条） | **主推 DAPG `--init`** | `64×64` | `val_acc 59.1%` / `skill_acc 49.6%` / `rare_acc 29.9%` | 中位存活 **21,086 刻**，**2/4 通关**（`greedy 1102` 23,953 刻、`sampled 1122` 23,995 刻 80 分），**3/3 首次缺氧恢复** | `47d13b071d2dc280344c39e607d9cd13d926dbc4081b875463c90c35eec86c32` |
+| `bc_v6_causal.pt` | **实验分支路线 B**：`cnn_v2` + 69维 + `chop=8` + 39世界前期采木 + 24世界 Early-DAgger + `stuck` 因果 Dropout | **路线 B 候选 DAPG `--init`（需同步 `models/features/macros.py`）** | `64×64` | `val_acc 61.2%` / `skill_acc 42.0%` / `rare_acc 31.3%`（`val_loss 1.068`） | 中位存活 **23,965 刻**，**3/4 零伤通关**（均分 **71.25**、均值 Return **+98.61**、零溺死/零怪死）；干地 `1162/1242` **2/3 跑通采木→工作台→木镐/木剑** | `d90a29d214ac3d36b492fc6e9a1fac4d9e9e44c983b852f931702cae03230ce2` |
+| `bc_v4_dagger.pt` | BC v4 + 2 轮真实 DAgger（累积 36,565 条） | `C/work` 基线主推 DAPG `--init` | `64×64` | `val_acc 59.1%` / `skill_acc 49.6%` / `rare_acc 29.9%` | 中位存活 **21,086 刻**，**2/4 通关**（`greedy 1102` 23,953 刻、`sampled 1122` 23,995 刻 80 分），**3/3 首次缺氧恢复** | `47d13b071d2dc280344c39e607d9cd13d926dbc4081b875463c90c35eec86c32` |
 | `bc_v4.pt` | 新版老师纯 BC v4（29,365 条，15 训练 + 3 验证世界） | 备选初始化 / 消融对照 | `64×64` | `val_acc 68.2%` / `skill_acc 48.9%` / `rare_acc 23.8%` | 中位存活 **16,256 刻**，**1/4 通关**（`sampled 1102` 23,952 刻 90 分无伤封顶） | `d148d1c99eeb81abe5f23dafc0f7b4dac3a11adf8bace99396df0a77a31ddce8` |
 
-> 种子隔离：两个权重的训练/验证世界均来自 `2000-3080`，与官方 10 评测种子（`EVAL_SEEDS`）及诊断种子（`1102, 1122, 1162-1242`）严格不相交。
+> 种子隔离：所有权重的训练/验证世界均来自 `2000-5046`，与官方 10 评测种子（`EVAL_SEEDS`）及诊断种子（`1102, 1122, 1162-1242`）严格不相交。
+> 若全组合入 `exp/bc-arch-fixes` 路线 B 方案，A 需同步将 `models.py`、`features.py`、`macros.py` 加入 `scripts/package_submission.py` 的 `CODE_FILES`（以及 `scripts/check_submission.py` 白名单）。
 
 ## D 的 DAPG 启动参考命令
 
