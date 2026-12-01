@@ -27,6 +27,7 @@ POV_SIZE="${POV_SIZE:-64}"
 DEVICE="${DEVICE:-cpu}"
 LR="${LR:-1e-4}"
 SEED="${SEED:-0}"
+TASKS="${TASKS:-wood,craft,survive_day}"
 TASK_WEIGHTS="${TASK_WEIGHTS:-{\"wood\":0.25,\"craft\":0.15,\"survive_day\":0.6}}"
 
 setup_real_env() {
@@ -129,7 +130,7 @@ PY
       --run "$RUN_DIR" \
       --init "$INIT_CKPT" \
       --pov-size "$POV_SIZE" \
-      --tasks wood,craft,survive_day \
+      --tasks "$TASKS" \
       --staged 0 \
       --task-weights "$TASK_WEIGHTS" \
       --num-envs "$NUM_ENVS" \
@@ -184,7 +185,7 @@ PY
       --run "$RUN_DIR" \
       --init "$INIT_CKPT" \
       --pov-size "$POV_SIZE" \
-      --tasks wood,craft,survive_day \
+      --tasks "$TASKS" \
       --staged 0 \
       --task-weights "$TASK_WEIGHTS" \
       --num-envs "$NUM_ENVS" \
@@ -207,13 +208,15 @@ PY
     fi
     setup_real_env
     WORKERS="${WORKERS:-2}"
+    VAL_SEEDS="${VAL_SEEDS:-4001,4002,4003,4004}"
     OUT_JSON="${OUT_JSON:-runs/eval/val_$(basename "$(dirname "$CKPT")")_$(basename "$CKPT" .pt).json}"
     mkdir -p "$(dirname "$OUT_JSON")"
-    echo "[eval_val] 独立验证种子自测（非官方 10 种子）: $CKPT -> $OUT_JSON (workers=$WORKERS)"
+    echo "[eval_val] 独立验证种子自测（非官方 10 种子，seeds=$VAL_SEEDS）: $CKPT -> $OUT_JSON (workers=$WORKERS)"
     python scripts/mcrl.py eval \
       --agent policy \
       --checkpoint "$CKPT" \
       --validation \
+      --seeds "$VAL_SEEDS" \
       --workers "$WORKERS" \
       --record \
       --out "$OUT_JSON"
