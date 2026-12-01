@@ -28,7 +28,9 @@ DEVICE="${DEVICE:-cpu}"
 LR="${LR:-1e-4}"
 SEED="${SEED:-0}"
 TASKS="${TASKS:-wood,craft,survive_day}"
-TASK_WEIGHTS="${TASK_WEIGHTS:-{\"wood\":0.25,\"craft\":0.15,\"survive_day\":0.6}}"
+if [[ -z "${TASK_WEIGHTS:-}" ]]; then
+  TASK_WEIGHTS='{"wood":0.25,"craft":0.15,"survive_day":0.6}'
+fi
 
 setup_real_env() {
   export JAVA_HOME="${JAVA_HOME:-${CONDA_PREFIX:-}}"
