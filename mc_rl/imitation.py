@@ -168,15 +168,35 @@ def load_demos(paths, drop_tasks=(), drop_from=()):
                 parts["groups"].append(data["groups"][keep])
             else:
                 grouped = False
-    # 旧版本的示范向量更短、动作更少：在末尾补 0 / False（新增特征和动作都追加在末尾）
+    # 旧版本的示范向量更短、动作更少：在末尾补 0 / False（新增特征和动作都追加在末尾）；
+    # 若缺失末尾 2 维显式阈值标志（low_air, shelter_time），则由 air / sun / ticks 自动无损补算。
     from mc_rl.features import vector_size
     from mc_rl.macros import NUM_MACROS
+    from survive_day.constants import MAX_EPISODE_STEPS
 
-    width = {"vec": max([vector_size()] + [a.shape[1] for a in parts["vec"]]),
+    vec_target = vector_size()
+    width = {"vec": max([vec_target] + [a.shape[1] for a in parts["vec"]]),
              "mask": max([NUM_MACROS] + [a.shape[1] for a in parts["mask"]])}
-    for key, fill in (("vec", 0.0), ("mask", False)):
-        parts[key] = [np.concatenate([a, np.full((a.shape[0], width[key] - a.shape[1]), fill, dtype=a.dtype)], 1)
-                      if a.shape[1] < width[key] else a for a in parts[key]]
+    upgraded_vecs = []
+    for a in parts["vec"]:
+        orig_w = a.shape[1]
+        if orig_w < width["vec"]:
+            pad = np.zeros((a.shape[0], width["vec"] - orig_w), dtype=a.dtype)
+            out = np.concatenate([a, pad], axis=1)
+            low_air_col, shelter_col = vec_target - 2, vec_target - 1
+            if orig_w <= low_air_col and orig_w > 3:
+                air = out[:, 3].astype(np.float64) * 300.0
+                out[:, low_air_col] = (air < 292.0 - 1e-2).astype(a.dtype)
+            if orig_w <= shelter_col and orig_w > 11:
+                ticks = out[:, 11].astype(np.float64) * float(MAX_EPISODE_STEPS)
+                sun = out[:, 4].astype(np.float64)
+                out[:, shelter_col] = ((ticks >= 10800.0 - 1e-2) | (sun < 0.5)).astype(a.dtype)
+            upgraded_vecs.append(out)
+        else:
+            upgraded_vecs.append(a)
+    parts["vec"] = upgraded_vecs
+    parts["mask"] = [np.concatenate([a, np.full((a.shape[0], width["mask"] - a.shape[1]), False, dtype=a.dtype)], 1)
+                     if a.shape[1] < width["mask"] else a for a in parts["mask"]]
     if not grouped:
         parts.pop("groups", None)
     shapes = {a.shape[1:] for a in parts["pov"]}

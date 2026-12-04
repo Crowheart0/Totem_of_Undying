@@ -102,6 +102,31 @@ class ScoreTableTest(unittest.TestCase):
             data = load_demos([path], drop_tasks=("hunt", "eat"), drop_from=[path])
         self.assertEqual(list(data["labels"]), [2, 3, 4])
 
+    def test_load_demos_backfills_threshold_flags_from_67dim_vectors(self):
+        from mc_rl.features import vector_size, vectorize
+        from mc_rl.imitation import load_demos
+        from mc_rl.macros import NUM_MACROS
+        from mc_rl.tasks import TASK_INDEX
+
+        mem = EpisodeMemory()
+        base = snapshot(MockSurviveEnv(seed=1).reset(), mem)
+        cases = [
+            dict(base, air=300.0, sun=1.0, ticks=0.0),
+            dict(base, air=292.0, sun=1.0, ticks=10799.0),
+            dict(base, air=291.0, sun=1.0, ticks=10800.0),
+            dict(base, air=300.0, sun=0.4, ticks=5000.0),
+        ]
+        full = np.stack([vectorize(s, TASK_INDEX["survive_day"]) for s in cases])
+        legacy67 = full[:, :-2]
+        self.assertEqual(legacy67.shape[1], vector_size() - 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "legacy67.npz")
+            np.savez(path, vec=legacy67, pov=np.zeros((len(cases), 64, 64, 3), np.uint8),
+                     mask=np.ones((len(cases), NUM_MACROS), bool), labels=np.zeros(len(cases), np.int64))
+            loaded = load_demos([path])
+        self.assertEqual(loaded["vec"].shape, full.shape)
+        np.testing.assert_allclose(loaded["vec"], full, atol=1e-6)
+
     def test_old_checkpoint_upgrade_keeps_policy(self):
         try:
             import torch
