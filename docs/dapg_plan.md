@@ -96,3 +96,26 @@
   - Update 2（联合更新）：`vf_loss=3.379`，`entropy=1.265`，`approx_kl=0.0311`，`bc_loss=1.962`，`bc_acc=0.398`，`bc_valid_frac=1.0`，`bc_coef=0.48`；
   - Update 3（联合更新）：`vf_loss=2.412`，`entropy=1.148`，`approx_kl=0.0241`，`bc_loss=1.479`，`bc_acc=0.552`，`bc_valid_frac=1.0`，`bc_coef=0.4608`；
   - Update 4（联合更新）：`vf_loss=7.675`，`entropy=1.357`，`approx_kl=0.0143`，`bc_loss=3.716`，`bc_acc=0.225`，`bc_valid_frac=1.0`，`bc_coef=0.4424`。
+
+---
+
+## 7. `chop=6` + `cnn_v2` 真实环境调参消融与候选权重归档（2026-12-05）
+
+为保持与 A 的三基线及 B 的纯 PPO 宏动作口径完全一致，在分支 `exp/bc-chop6-dapg` 上将 `mc_rl/macros.py` 回退至官方 `chop=6`（48 刻），仅保留 `models.py`（`cnn_v2`）、`features.py`（69 维显式 `low_air` / `shelter_time`）与 `imitation.py`（`load_demos` 自动补算 69 维 + `stuck_dropout`），用全量 `chop=6` 清洗数据离线重训得初始化底座 `checkpoints/bc_v6_chop6.pt`，并在云端（16c32G，训练种子 `1300-1999`，预算 `60,000` 步 / `≤90` 局，严格在 10 万步 / 100 局预算内）完成三组关键在线微调对照。
+
+### 7.1 四版本 9 种子 `greedy`（`deterministic=True`）同口径对比
+
+评测种子：干地诊断 `1162, 1222, 1242` + 独立验证 `10010-10015`（与所有训练种子及官方 10 评测种子严格隔离），官方 `chop=6`，`water_guard=False`：
+
+| 版本 | 在线微调配置 | 9 种子通关 | 中位存活 | 采木 (`log1`) | 工作台 | 木制工具（木剑/木镐） | 确认封顶 | 关键诊断 |
+| --- | --- | :---: | ---: | :---: | :---: | :---: | :---: | --- |
+| `bc_v6_chop6.pt` | 纯 BC 初始化（4 轮 36 局均值） | 7.5/9（83.3%） | ~23,945 | 3.0/9 | 1.8/9 | 1.0/9 | 7.5/9 | 强冷启动底座，偶发白天掉洞/夜怪死 |
+| `dapg_v6_chop6/best.pt`（u15） | `bc_coef=0.15, lr=3e-5, ent=0.002, rollout=256` | 6/9（66.7%） | 23,895 | 0/9 | 0/9 | 0/9 | 6/9 | **反面消融**：未清洗在线 `bc_loss` 比 `pg_loss` 大 50–200×，灌爆 `turn_right_big`（43–98%）且夜晚熵由 `0.04` 飙升至 `0.85` |
+| `dapg_v6_chop6_nobc/best.pt`（u28） | `bc_coef=0, lr=1e-5, ent=0.0005, vf=0.25, rollout=512, warmup=10, survive_day=0.8` | 8/9（88.9%） | 23,960 | 1/9 | 1/9 | 1/9（木剑） | 7/9 | 彻底治愈打转（`0.2–1.8%`）与熵爆（`0.06`），训练分 `35.0→60.2` 单调提升，但 `survive_day` 占比过高使采木变保守 |
+| **`checkpoints/ppo_v6_chop6_skill_last.pt`**（u30） | 同上防崩超参 + 技能平衡配比 `wood:0.40, craft:0.25, survive_day:0.35` | **9/9（100% 满血）** | **23,956** | **3/9** | **3/9** | **2/9（1 木剑 + 1 木镐）** | **8/9** | **生存率、工作台、木制工具、封顶全面最优**（0 死亡；`1162` 采木→木剑装备、`10013` 采木→工作台、`10015` 采木→木镐；离线 `val_acc` `0.670→0.692`） |
+
+### 7.2 候选归档与提交注意事项
+
+- **已归档最终候选权重**：`checkpoints/ppo_v6_chop6_skill_last.pt`（SHA-256：`c73fd29ffd35fa9c9d8bcd6aea8f53c13c1e342d389c7e5d67232ed6dea83790`），本地同步放置于 `weights/best.pt` 供 `submission.py` 加载；
+- **待 A 同步的打包白名单**：因 `macros.py` 已保持官方 `chop=6`，打包提交时 A 只需在 `scripts/package_submission.py`（`CODE_FILES`）和 `scripts/check_submission.py`（`REQUIRED_FILES`）中追加 `models.py` 与 `features.py`；
+- **待完成 M5 正式评测**：按 `submission.py` 口径（`deterministic=True`）在官方 10 个固定种子（`EVAL_SEEDS`）上评测并录回放 HTML，产出最终 `results/policy.json` 与 `results/replay/`。
