@@ -7,6 +7,7 @@
 #   bash scripts/train_dapg.sh train           # M3 主线：固定权重联合微调（staged=0）
 #   bash scripts/train_dapg.sh staged          # 对照组：5 阶段课程解锁（staged=1）
 #   bash scripts/train_dapg.sh ablation_no_bc  # 消融组：仅 BC 初始化 + 纯 PPO（关闭持续模仿损失）
+#   bash scripts/train_dapg.sh skill_dapg      # 增强版：one-hot 对齐 + 技能过滤在线 BC + tools 课程
 #   bash scripts/train_dapg.sh eval_val <ckpt> # 独立验证种子自测（不碰官方 10 评测种子）
 #
 # 可通过环境变量覆盖默认配置（便于 16GB 笔记本与多核服务器共用）：
@@ -198,6 +199,52 @@ PY
       --bc-decay 1.0 \
       --bc-min 0 \
       --lr "$LR" \
+      --seed "$SEED" \
+      --device "$DEVICE"
+    ;;
+
+  skill_dapg)
+    setup_real_env
+    RUN_DIR="${RUN_DIR:-runs/dapg_v6_chop6_skill_v2}"
+    INIT_CKPT="${INIT_CKPT_SKILL:-checkpoints/bc_v6_chop6.pt}"
+    NUM_ENVS="${NUM_ENVS:-4}"
+    TOTAL_STEPS="${TOTAL_STEPS:-80000}"
+    MAX_EPISODES="${MAX_EPISODES:-95}"
+    CRITIC_WARMUP="${CRITIC_WARMUP:-10}"
+    SKILL_LR="${SKILL_LR:-1e-5}"
+    SKILL_TASKS="${SKILL_TASKS:-wood,craft,tools,survive_day}"
+    SKILL_WEIGHTS="${SKILL_WEIGHTS:-{\"wood\":0.35,\"craft\":0.20,\"tools\":0.15,\"survive_day\":0.30}}"
+    ALIGN_PROB="${ALIGN_PROB:-0.7}"
+    BC_COEF="${BC_COEF:-0.015}"
+    BC_DECAY="${BC_DECAY:-0.95}"
+    BC_MIN="${BC_MIN:-0.002}"
+    CHOP_REACH="${CHOP_REACH:-2.4}"
+    echo "[skill_dapg] 技能链增强 DAPG -> $RUN_DIR (init=$INIT_CKPT, align=$ALIGN_PROB, bc_skill_only=1, bc_coef=$BC_COEF)"
+    python scripts/mcrl.py ppo \
+      --run "$RUN_DIR" \
+      --init "$INIT_CKPT" \
+      --pov-size "$POV_SIZE" \
+      --tasks "$SKILL_TASKS" \
+      --staged 0 \
+      --task-weights "$SKILL_WEIGHTS" \
+      --train-seeds 1300-1999 \
+      --num-envs "$NUM_ENVS" \
+      --rollout-steps 512 \
+      --epochs 2 \
+      --minibatch 256 \
+      --total-steps "$TOTAL_STEPS" \
+      --max-episodes "$MAX_EPISODES" \
+      --critic-warmup "$CRITIC_WARMUP" \
+      --lr "$SKILL_LR" \
+      --clip 0.1 \
+      --vf-coef 0.25 \
+      --ent-coef 0.0005 \
+      --bc-coef "$BC_COEF" \
+      --bc-decay "$BC_DECAY" \
+      --bc-min "$BC_MIN" \
+      --bc-skill-only 1 \
+      --align-survive-onehot "$ALIGN_PROB" \
+      --chop-reach "$CHOP_REACH" \
       --seed "$SEED" \
       --device "$DEVICE"
     ;;

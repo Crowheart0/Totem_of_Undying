@@ -25,8 +25,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# 提交包里 code/ 只放实际改过的算法文件（路线 3 全部四个）
-CODE_FILES = ["agents.py", "ppo.py", "imitation.py", "expert.py"]
+# 提交包里 code/ 只放实际改过的算法/网络/特征文件（路线 3 含 cnn_v2 与 69 维特征）
+CODE_FILES = ["agents.py", "ppo.py", "imitation.py", "expert.py", "models.py", "features.py"]
 
 
 def copy_if(src: Path, dst: Path):

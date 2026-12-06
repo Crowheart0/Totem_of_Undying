@@ -21,6 +21,8 @@ REQUIRED_FILES = [
     "code/mc_rl/ppo.py",
     "code/mc_rl/imitation.py",
     "code/mc_rl/expert.py",
+    "code/mc_rl/models.py",
+    "code/mc_rl/features.py",
     "results/policy.json",
     "results/noop.json",
     "results/daytime.json",

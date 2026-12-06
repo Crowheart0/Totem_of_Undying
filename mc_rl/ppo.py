@@ -17,10 +17,23 @@ import torch
 import torch.nn.functional as F
 from torch.distributions import Categorical
 
+from mc_rl.macros import MACRO_INDEX, NUM_MACROS
 from mc_rl.models import ActorCritic, save_checkpoint, to_tensors
 from mc_rl.render import save_replay  # noqa: F401  （旧接口）
 from mc_rl.task_env import as_batch
-from mc_rl.tasks import TASK_NAMES, TASKS, get_task
+from mc_rl.tasks import TASK_INDEX, TASK_NAMES, TASKS, get_task
+
+# 在线 DAPG 过滤模仿损失保留的核心技能宏动作：屏蔽探索/转向/漫游标签，避免分布外灌爆 turn_right_big。
+ONLINE_BC_SKILL_MACROS = (
+    "chop", "attack",
+    "craft_planks", "craft_stick", "craft_table", "place_table",
+    "craft_pickaxe", "craft_sword", "equip_sword", "equip_pickaxe",
+    "equip_meat", "eat", "dig_down", "seal_above",
+    "craft_torch", "place_torch",
+)
+
+# 可与 survive_day 白天前置阶段对齐 task one-hot 的子任务（刻意排除开局即挖坑的 shelter）。
+ALIGNABLE_SURVIVE_TASKS = frozenset({"wood", "craft", "tools"})
 
 DEFAULTS = dict(
     num_envs=8,
@@ -37,6 +50,9 @@ DEFAULTS = dict(
     bc_coef=0.0,  # 纯 PPO 默认不使用专家；DAPG 显式传入正系数
     bc_decay=0.97,
     bc_min=0.0,
+    bc_skill_only=False,  # True 时在线模仿损失仅对核心技能标签生效，屏蔽转向/漫游噪声
+    bc_keep_macros="",  # 可选逗号分隔白名单，非空时覆盖 ONLINE_BC_SKILL_MACROS
+    align_survive_onehot=0.0,  # wood/craft/tools 训练局按此概率将 task one-hot 对齐为 survive_day
     total_ticks=2_000_000,
     total_steps=100_000,  # 策略决策预算，与游戏刻数分开统计
     max_episodes=100,
@@ -54,6 +70,36 @@ DEFAULTS = dict(
     staged=True,  # 按阶段由易到难解锁任务
     start_stage=0,
 )
+
+
+def build_bc_action_mask(num_actions=NUM_MACROS, keep_macros=ONLINE_BC_SKILL_MACROS, device="cpu"):
+    """返回 bool[num_actions] 掩码，标记允许参与在线模仿损失的老师宏动作。"""
+    mask = torch.zeros(num_actions, dtype=torch.bool, device=device)
+    for name in keep_macros:
+        idx = MACRO_INDEX.get(name)
+        if idx is not None and idx < num_actions:
+            mask[idx] = True
+    return mask
+
+
+def remap_obs_task(obs, task_name="survive_day"):
+    """复制观测并将其向量中的任务 one-hot 重映射为目标任务（不修改奖励结算器）。"""
+    from mc_rl.features import EXTRA_NAMES, core_vector_size
+    from mc_rl.tasks import EXTENSION_TASKS
+
+    target = TASK_INDEX[task_name]
+    n_core, n_ext = len(TASKS), len(EXTENSION_TASKS)
+    core = core_vector_size()
+    vec = np.array(obs["vec"], dtype=np.float32, copy=True)
+    vec[core - n_core:core] = 0.0
+    ext_start = core + len(EXTRA_NAMES)
+    if vec.shape[-1] >= ext_start + n_ext and n_ext:
+        vec[ext_start:ext_start + n_ext] = 0.0
+    if target < n_core:
+        vec[core - n_core + target] = 1.0
+    elif vec.shape[-1] >= ext_start + n_ext:
+        vec[ext_start + (target - n_core)] = 1.0
+    return {**obs, "vec": vec}
 
 
 def parse_seeds(text):
@@ -205,11 +251,13 @@ def compute_gae(rewards, values, dones, last_value, gamma, lam):
     return advantages, advantages + values
 
 
-def ppo_loss(logits, value, mask, actions, old_logp, adv, ret, labels, clip, vf_coef, ent_coef, bc_coef):
+def ppo_loss(logits, value, mask, actions, old_logp, adv, ret, labels, clip, vf_coef, ent_coef, bc_coef,
+             bc_action_mask=None):
     """PPO 的一个小批量损失。返回 (总损失, 统计字典)。
 
     mask 定义合法动作；adv 是原始优势，批量大于 1 时做标准化。
-    labels 是专家动作，-1 表示没有标签；bc_coef > 0 时只对合法标签计算交叉熵。
+    labels 是专家动作，-1 表示没有标签；bc_coef > 0 时只对合法标签计算交叉熵，
+    若传入 bc_action_mask（bool[num_actions]），则仅对掩码允许的技能标签生效。
     统计字典含 pg_loss / vf_loss / entropy / approx_kl / clip_frac。
     bc_coef > 0 时另记 bc_loss / bc_acc / bc_valid_frac。
     """
@@ -240,6 +288,8 @@ def ppo_loss(logits, value, mask, actions, old_logp, adv, ret, labels, clip, vf_
         safe_labels = labels.clamp(0, num_actions - 1)
         legal = mask.gather(1, safe_labels.unsqueeze(1)).squeeze(1)
         valid = (labels >= 0) & (labels < num_actions) & legal
+        if bc_action_mask is not None:
+            valid = valid & bc_action_mask.to(valid.device)[safe_labels]
         stats.update(bc_loss=0.0, bc_acc=0.0, bc_valid_frac=float(valid.float().mean()))
         if valid.any():
             expert_logits = masked_logits[valid]
@@ -252,7 +302,7 @@ def ppo_loss(logits, value, mask, actions, old_logp, adv, ret, labels, clip, vf_
     return loss, stats
 
 
-def ppo_update(model, optimizer, data, cfg, bc_coef, device, value_only=False):
+def ppo_update(model, optimizer, data, cfg, bc_coef, device, value_only=False, bc_action_mask=None):
     """多轮小批量更新。value_only=True 时只训练价值头（共享特征 detach），用于从 BC 初始化后的预热。
     近似 KL 超过 1.5×target_kl 时跳过这一步并结束本次更新。"""
     n = len(data["actions"])
@@ -280,7 +330,8 @@ def ppo_update(model, optimizer, data, cfg, bc_coef, device, value_only=False):
             else:
                 logits, value = model(obs)
                 loss, part = ppo_loss(logits, value, obs["mask"], actions, old_logp, adv, ret, labels,
-                                      cfg["clip"], cfg["vf_coef"], cfg["ent_coef"], bc_coef)
+                                      cfg["clip"], cfg["vf_coef"], cfg["ent_coef"], bc_coef,
+                                      bc_action_mask=bc_action_mask)
                 for key, val in part.items():
                     stats[key].append(val)
                 if cfg.get("target_kl") and part["approx_kl"] > 1.5 * cfg["target_kl"]:
@@ -329,9 +380,27 @@ def train_ppo(vec, cfg, run_dir, init=None, device="cuda", log_fn=print):
     env0_episodes = 0
     prev_ticks = np.zeros(n_env, dtype=np.int64)
 
+    bc_action_mask = None
+    keep_text = str(cfg.get("bc_keep_macros") or "").strip()
+    if keep_text:
+        keep_list = [name.strip() for name in keep_text.split(",") if name.strip()]
+        bc_action_mask = build_bc_action_mask(model.num_actions, keep_list, device=device)
+    elif cfg.get("bc_skill_only"):
+        bc_action_mask = build_bc_action_mask(model.num_actions, ONLINE_BC_SKILL_MACROS, device=device)
+
+    align_prob = float(cfg.get("align_survive_onehot", 0.0) or 0.0)
+    if not 0.0 <= align_prob <= 1.0:
+        raise ValueError("align_survive_onehot must be in [0, 1]")
+
+    def should_align(task_name):
+        return align_prob > 0.0 and task_name in ALIGNABLE_SURVIVE_TASKS and rng.random() < align_prob
+
     tasks = [curriculum.sample() for _ in range(n_env)]
     records = [bool(cfg["replay_every"])] + [False] * (n_env - 1)
     obs, labels = vec.reset(tasks, [int(rng.choice(seeds)) for _ in range(n_env)], records)
+    remap_flags = [should_align(t) for t in tasks]
+    obs = [remap_obs_task(o) if remap_flags[i] else o for i, o in enumerate(obs)]
+    pending_next_task = {}
     total_ticks = 0
     decision_steps = 0
     update = 0
@@ -362,8 +431,10 @@ def train_ppo(vec, cfg, run_dir, init=None, device="cuda", log_fn=print):
             for j, i in enumerate(indices):
                 pending[i] = (batch["vec"][j], batch["pov"][j], batch["mask"][j], action[j], logp[j], value[j],
                               labels[i])
+                next_task = curriculum.sample()
+                pending_next_task[i] = next_task
                 record = bool(cfg["replay_every"]) and i == 0 and (env0_episodes + 1) % cfg["replay_every"] == 0
-                vec.step_one(i, action[j], curriculum.sample(), int(rng.choice(seeds)), record)
+                vec.step_one(i, action[j], next_task, int(rng.choice(seeds)), record)
 
         send(list(range(n_env)))
         while pending:
@@ -381,8 +452,9 @@ def train_ppo(vec, cfg, run_dir, init=None, device="cuda", log_fn=print):
                 scale = ret_std.std if cfg["normalize_reward"] else 1.0
                 r = float(np.clip(raw / max(scale, 1e-6), -10.0, 10.0))
                 if done and info.get("truncated") and "final_obs" in info:
+                    final_obs = remap_obs_task(info["final_obs"]) if remap_flags[i] else info["final_obs"]
                     with torch.no_grad():
-                        _, v_final = model(to_tensors(as_batch([info["final_obs"]]), device))
+                        _, v_final = model(to_tensors(as_batch([final_obs]), device))
                     r += cfg["gamma"] * float(v_final)
                 b = buf[i]
                 for key, value in (("vec", vec_i), ("pov", pov_i), ("mask", mask_i), ("actions", a_i),
@@ -392,6 +464,7 @@ def train_ppo(vec, cfg, run_dir, init=None, device="cuda", log_fn=print):
                 if done:
                     prev_ticks[i] = 0
                     running_ret[i] = 0.0
+                    remap_flags[i] = should_align(pending_next_task.get(i))
                     if i == 0:
                         env0_episodes += 1
                     ep = info.get("episode")
@@ -404,7 +477,8 @@ def train_ppo(vec, cfg, run_dir, init=None, device="cuda", log_fn=print):
                             path = save_replay(run_dir, f"u{update:04d}_{ep['task']}_{int(ep['score'])}",
                                                info["replay"])
                             log_fn(f"  回放已保存 {path}")
-                obs[i], labels[i] = new_obs, new_label
+                obs[i] = remap_obs_task(new_obs) if remap_flags[i] else new_obs
+                labels[i] = new_label
                 counts[i] += 1
                 if counts[i] < T:
                     again.append(i)
@@ -435,7 +509,8 @@ def train_ppo(vec, cfg, run_dir, init=None, device="cuda", log_fn=print):
         warm = init is not None and update < cfg["critic_warmup"]
         # 这批成绩是更新前的策略打出来的：best.pt 存更新前的权重
         acting_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-        stats = ppo_update(model, optimizer, data, cfg, bc_coef, device, value_only=warm)
+        stats = ppo_update(model, optimizer, data, cfg, bc_coef, device, value_only=warm,
+                           bc_action_mask=bc_action_mask)
         stats["value_only"] = float(warm)
         update += 1
         if not warm:
@@ -471,7 +546,8 @@ def train_ppo(vec, cfg, run_dir, init=None, device="cuda", log_fn=print):
             save_checkpoint(os.path.join(run_dir, "last.pt"), model, extra)
         select = selection_score(per_task, names, curriculum)
         row["select_score"] = select
-        if select is not None and select > best_score:
+        # 仅在 Actor 真正开始更新后（跳过 critic_warmup 期）才保存 best.pt，避免锁死在未更新的初始权重上
+        if (not warm) and select is not None and select > best_score:
             best_score = select
             save_checkpoint(os.path.join(run_dir, "best.pt"), model,
                             {**extra, "mean_score": mean_score, "select_score": select}, state_dict=acting_state)

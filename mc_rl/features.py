@@ -65,6 +65,18 @@ def hand_type(observation):
     return hand if hand in HAND_ITEMS else ("air" if hand in ("none", "") else "other")
 
 
+# 主动原地执行的技能宏动作：执行期间水平位移为 0 属正常行为，不应计入卡滞 stuck。
+STATIONARY_MACROS = frozenset({
+    "noop", "chop", "attack", "use", "sneak",
+    "look_up", "look_down", "look_level",
+    "craft_planks", "craft_stick", "craft_table", "craft_torch", "craft_furnace",
+    "place_table", "place_torch", "place_furnace",
+    "craft_pickaxe", "craft_sword", "smelt_meat",
+    "equip_sword", "equip_pickaxe", "equip_meat", "eat",
+    "dig_down", "seal_above",
+})
+
+
 class EpisodeMemory:
     """一局里由智能体自己记下的量：出生点、步数、工作台位置、封顶次数、伤害历史。
 
@@ -88,7 +100,7 @@ class EpisodeMemory:
         self.dig_anchor = None
         self.meals = 0
 
-    def observe(self, state):
+    def observe(self, state, macro=None):
         pos = (state["x"], state["y"], state["z"])
         if self.spawn is None:
             self.spawn = pos
@@ -97,7 +109,10 @@ class EpisodeMemory:
         self.last_life = state["life"]
         if self.last_pos is not None:
             moved = math.hypot(pos[0] - self.last_pos[0], pos[2] - self.last_pos[2])
-            self.stuck = self.stuck + 1 if moved < 0.15 else 0
+            if macro in STATIONARY_MACROS:
+                self.stuck = 0
+            else:
+                self.stuck = self.stuck + 1 if moved < 0.15 else 0
         self.last_pos = pos
 
     @staticmethod

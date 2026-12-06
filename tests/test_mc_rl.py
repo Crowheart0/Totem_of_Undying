@@ -420,6 +420,45 @@ class TaskEnvTest(unittest.TestCase):
         self.assertEqual(expert._go({"stuck": 3, "pitch": 0.0}), "forward_jump")
         self.assertEqual(expert._go({"stuck": 4, "pitch": 0.0}), "turn_right_big")
 
+    def test_stationary_macros_do_not_accumulate_stuck(self):
+        mem = EpisodeMemory()
+        base = {"x": 0.0, "y": 64.0, "z": 0.0, "life": 20.0}
+        mem.observe(base)
+        mem.observe(base, macro="forward")
+        mem.observe(base, macro="forward")
+        self.assertEqual(mem.stuck, 2)
+        # 贴树挥击/合成/挖井等主动静止技能不应累计或残留 stuck
+        mem.observe(base, macro="chop")
+        self.assertEqual(mem.stuck, 0)
+        mem.observe(base, macro="chop")
+        self.assertEqual(mem.stuck, 0)
+        # 原地转向或移动无位移仍按卡滞累计，有助于打破原地抖动
+        mem.observe(base, macro="turn_right")
+        self.assertEqual(mem.stuck, 1)
+
+    def test_expert_chop_reach_and_table_before_stick(self):
+        expert = Expert(seed=0, chop_reach=2.4)
+        expert.reset(get_task("wood"))
+        state = {
+            "x": 0.0, "y": 64.0, "z": 0.0, "yaw": 0.0, "pitch": 0.0,
+            "air": 300.0, "dy": 0.0, "sky": 1.0, "stuck": 0.0,
+            "log": 0.0, "cobblestone": 0.0, "coal": 0.0,
+            "planks": 4.0, "stick": 0.0, "crafting_table": 0.0,
+            "wooden_pickaxe": 0.0, "wooden_sword": 0.0, "table_near": 0.0,
+        }
+        priv = {
+            "logs": [(0.0, 1.0, 3.0)],
+            "entities": [],
+            "ray": {"hit": "block", "type": "log", "distance": 3.0},
+        }
+        # 距离 3.0 > chop_reach 2.4 时先走近再砍，避免 64×64 下远程挥击断档
+        self.assertEqual(expert.chop_toward(state, priv), "forward")
+        priv["ray"]["distance"] = 2.0
+        self.assertEqual(expert.chop_toward(state, priv), "chop")
+        # 有 4 或 6 块木板且未合成工作台时，优先合成工作台而非先把木板全烧成木棍
+        self.assertEqual(expert.craft_chain(state, want_tools=True), "craft_table")
+        self.assertEqual(expert.craft_chain(dict(state, planks=6.0), want_tools=True), "craft_table")
+
 
 class MyTaskTest(unittest.TestCase):
     def test_my_task_is_a_valid_score_table(self):
@@ -539,6 +578,51 @@ class PPOMathTest(unittest.TestCase):
         self.assertIsNone(selection_score(per_task, list(TASK_NAMES), cur))
         per_task["survive_day"] = {"score": 40.0, "n": 5}
         self.assertEqual(selection_score(per_task, list(TASK_NAMES), cur), 40.0)
+
+    def test_ppo_bc_skill_mask_filters_non_skill_labels(self):
+        import torch
+
+        from mc_rl.macros import NUM_MACROS
+        from mc_rl.ppo import build_bc_action_mask, ppo_loss
+
+        logits = torch.zeros(4, NUM_MACROS, requires_grad=True)
+        mask = torch.ones(4, NUM_MACROS, dtype=torch.bool)
+        zero = torch.zeros(4)
+        actions = torch.zeros(4, dtype=torch.long)
+        old_logp = torch.full((4,), -float(np.log(NUM_MACROS)))
+        labels = torch.tensor([
+            MACRO_INDEX["chop"],
+            MACRO_INDEX["turn_right_big"],
+            MACRO_INDEX["forward"],
+            MACRO_INDEX["craft_table"],
+        ])
+        skill_mask = build_bc_action_mask(NUM_MACROS)
+        pure, _ = ppo_loss(logits, zero, mask, actions, old_logp, zero, zero, labels, 0.2, 0.5, 0.01, 0.0)
+        mixed, stats = ppo_loss(logits, zero, mask, actions, old_logp, zero, zero, labels, 0.2, 0.5, 0.01, 0.5,
+                                bc_action_mask=skill_mask)
+        # 4 条里只有 chop 和 craft_table 命中技能白名单，turn_right_big / forward 必须零梯度
+        self.assertAlmostEqual(stats["bc_valid_frac"], 0.5, places=6)
+        grad = torch.autograd.grad(mixed - pure, logits)[0]
+        self.assertGreater(torch.count_nonzero(grad[0]).item(), 0)
+        self.assertEqual(torch.count_nonzero(grad[1]).item(), 0)
+        self.assertEqual(torch.count_nonzero(grad[2]).item(), 0)
+        self.assertGreater(torch.count_nonzero(grad[3]).item(), 0)
+
+    def test_remap_obs_task_aligns_to_survive_day(self):
+        from mc_rl.features import task_of_vectors
+        from mc_rl.ppo import remap_obs_task
+        from mc_rl.tasks import TASK_INDEX
+
+        env = TaskEnv(make_base_factory("mock"))
+        try:
+            obs = env.reset("wood", 1)
+            self.assertEqual(int(task_of_vectors(obs["vec"][None])[0]), TASK_INDEX["wood"])
+            remapped = remap_obs_task(obs, "survive_day")
+            self.assertEqual(int(task_of_vectors(remapped["vec"][None])[0]), TASK_INDEX["survive_day"])
+            # 原观测不被原地修改
+            self.assertEqual(int(task_of_vectors(obs["vec"][None])[0]), TASK_INDEX["wood"])
+        finally:
+            env.close()
 
 
 class CurriculumTest(unittest.TestCase):
@@ -664,9 +748,36 @@ class LearningTest(unittest.TestCase):
         self.assertEqual(history[0]["val_samples"], n_val)
         # 训练集 40 条非 sneak + 约 7 条 sneak（<= 50），显著少于原始 240 条
         self.assertLessEqual(history[0]["train_samples"], 50)
-        for key in ("val_acc", "val_rare_acc", "val_macro_acc", "val_skill_acc", "val_loss"):
+        for key in ("val_acc", "val_rare_acc", "val_macro_acc", "val_skill_acc",
+                    "val_vis_skill_acc", "val_craft_skill_acc", "val_loss"):
             self.assertIn(key, history[-1])
             self.assertTrue(np.isfinite(history[-1][key]))
+
+    def test_train_bc_caps_trb_and_supports_vis_select_and_onehot_align(self):
+        from mc_rl.imitation import train_bc
+        from mc_rl.macros import NUM_MACROS
+
+        n_other, n_trb, n_val = 40, 200, 20
+        total = n_other + n_trb + n_val
+        vec = np.zeros((total, vector_size(len(TASKS))), dtype=np.float32)
+        pov = np.zeros((total, 64, 64, 3), dtype=np.uint8)
+        mask = np.ones((total, NUM_MACROS), dtype=bool)
+        labels = np.array(
+            [MACRO_INDEX["chop"]] * 20
+            + [MACRO_INDEX["forward"]] * 20
+            + [MACRO_INDEX["turn_right_big"]] * n_trb
+            + [MACRO_INDEX["chop"]] * 10
+            + [MACRO_INDEX["craft_table"]] * 10,
+            dtype=np.int64,
+        )
+        groups = np.array([1002] * (n_other + n_trb) + [1001] * n_val, dtype=np.int64)
+        data = {"vec": vec, "pov": pov, "mask": mask, "labels": labels, "groups": groups}
+        _model, history = train_bc(data, arch="mlp", epochs=2, device="cpu", log_fn=lambda *_: None,
+                                   sneak_cap=None, trb_cap=0.15, chop_boost=1.5,
+                                   focus_vis_select=True, align_survive_onehot=0.5, augment=False)
+        self.assertEqual(history[0]["val_samples"], n_val)
+        self.assertLessEqual(history[0]["train_samples"], 50)
+        self.assertTrue(np.isfinite(history[-1]["val_vis_skill_acc"]))
 
     @solution
     def test_bc_then_ppo_smoke(self):
