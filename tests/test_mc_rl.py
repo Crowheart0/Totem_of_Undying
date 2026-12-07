@@ -1021,6 +1021,40 @@ class LearningTest(unittest.TestCase):
         self.assertEqual(exp.sprint_jump(dict(base, stuck=2.0), None), "turn_right_big")
         self.assertEqual(exp.sprint_jump(dict(base, stuck=3.0), None), "sprint_jump")
 
+    def test_scarce_skills_augmentation_keeps_masks_consistent(self):
+        import torch
+
+        from mc_rl.features import vectorize
+        from mc_rl.imitation import _augment_scarce_skills
+        from mc_rl.macros import action_mask
+        from mc_rl.tasks import TASK_INDEX
+
+        mem = EpisodeMemory()
+        base = snapshot(MockSurviveEnv(seed=1).reset(), mem)
+        day_s = dict(base, ticks=3000.0, sky=1.0, food=20.0, life=20.0, beef=0.0, torch=0.0)
+        dark_s = dict(base, ticks=13000.0, sky=0.0, sealed=1.0, light=0.0, food=20.0, life=20.0, torch=0.0)
+        rows = ([day_s] * 400) + ([dark_s] * 400)
+        vecs = np.stack([vectorize(s, TASK_INDEX["survive_day"]) for s in rows])
+        masks = np.stack([action_mask(s) for s in rows])
+        labels = np.array([MACRO_INDEX["forward"]] * 400 + [MACRO_INDEX["sneak"]] * 400, dtype=np.int64)
+        obs = {"vec": torch.as_tensor(vecs.copy()), "mask": torch.as_tensor(masks.copy())}
+        out_lbl = _augment_scarce_skills(obs, labels, np.random.default_rng(0), "cpu")
+        out_vec = obs["vec"].numpy()
+        out_mask = obs["mask"].numpy()
+        # 所有重标后的动作均满足 mask 为 True
+        self.assertTrue(np.all(out_mask[np.arange(len(out_lbl)), out_lbl]))
+        # 确实生成了 equip_meat、eat 与暗穴 place_torch
+        em_rows = out_lbl == MACRO_INDEX["equip_meat"]
+        eat_rows = out_lbl == MACRO_INDEX["eat"]
+        pt_rows = out_lbl == MACRO_INDEX["place_torch"]
+        self.assertGreater(int(em_rows.sum()), 0)
+        self.assertGreater(int(eat_rows.sum()), 0)
+        self.assertGreater(int(pt_rows.sum()), 0)
+        # 所有进食样本都是饥饿状态，所有插火把样本都在暗穴内（不在白天露天）
+        self.assertTrue(np.all(out_vec[em_rows | eat_rows, 1] < 0.8))
+        self.assertTrue(np.all(out_vec[pt_rows, 7] < 0.5))
+        self.assertTrue(np.all(out_vec[pt_rows, 6] < 0.25))
+
     @solution
     def test_bc_then_ppo_smoke(self):
         from mc_rl.imitation import collect, train_bc

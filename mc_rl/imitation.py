@@ -436,6 +436,124 @@ def _augment_night_inventory(obs, mb_vec, mb_lbl, rng, device):
     obs["mask"] = torch.as_tensor(mask_np, dtype=obs["mask"].dtype, device=device)
 
 
+def _augment_scarce_skills(obs, labels_np, rng, device):
+    """基于专家精确规则的稀缺技能反事实增强（仅用于训练小批次）。
+
+    1. 饥饿进食链（equip_meat -> eat）：仅依赖 food/life/肉类背包与主手，与像素无关；
+       在少量干燥白天与封顶夜间潜行帧上注入 food<=15 + 肉类，精确重标为 equip_meat / eat，
+       同时在白天满饱腹（food>=18）帧上注入带肉负例，确保满饱腹绝不误切肉。
+    2. 暗穴一次性插火把（place_torch）：在密闭暗穴（sky=0, sealed>=1, light<0.25）的潜行帧上
+       少量注入火把并重标为 place_torch；配合 _augment_night_inventory 的已点亮（light=14/15）
+       潜行反事实样本，形成“暗穴插 1 根→点亮后立即恢复 sneak”的自终止闭环；
+       同时在白天露天 survive_day 帧上注入火把负例，防止白天露天浪费火把。
+    """
+    from mc_rl.features import VECTOR_HAND_ITEMS, VECTOR_INVENTORY_ITEMS, VECTOR_NAMES, task_of_vectors
+    from mc_rl.tasks import TASK_INDEX
+
+    if obs["vec"].shape[-1] < 69:
+        return labels_np
+    inv_base = len(VECTOR_NAMES) + 2
+    hand_base = inv_base + len(VECTOR_INVENTORY_ITEMS)
+    n_hand = len(VECTOR_HAND_ITEMS)
+    col_pick = inv_base + VECTOR_INVENTORY_ITEMS.index("wooden_pickaxe")
+    col_sword = inv_base + VECTOR_INVENTORY_ITEMS.index("wooden_sword")
+    col_torch = inv_base + VECTOR_INVENTORY_ITEMS.index("torch")
+    meat_specs = tuple(
+        (inv_base + VECTOR_INVENTORY_ITEMS.index(k), hand_base + VECTOR_HAND_ITEMS.index(k))
+        for k in ("beef", "porkchop", "cooked_beef")
+    )
+    col_beef = meat_specs[0][0]
+    hand_air = hand_base + VECTOR_HAND_ITEMS.index("air")
+    hand_meat_cols = [hand_base + VECTOR_HAND_ITEMS.index(k)
+                      for k in ("beef", "porkchop", "cooked_beef", "cooked_porkchop")]
+
+    sneak_id = MACRO_INDEX["sneak"]
+    equip_meat_id = MACRO_INDEX["equip_meat"]
+    eat_id = MACRO_INDEX["eat"]
+    place_torch_id = MACRO_INDEX["place_torch"]
+    equip_sword_id = MACRO_INDEX["equip_sword"]
+    equip_pick_id = MACRO_INDEX["equip_pickaxe"]
+    protect_ids = (
+        MACRO_INDEX["dig_down"], MACRO_INDEX["seal_above"],
+        MACRO_INDEX["place_table"], MACRO_INDEX["craft_table"],
+    )
+
+    vec_np = obs["vec"].detach().cpu().numpy().copy()
+    mask_np = obs["mask"].detach().cpu().numpy().copy()
+    lbl_out = np.asarray(labels_np, dtype=np.int64).copy()
+    n = len(lbl_out)
+
+    dry = vec_np[:, 67] < 0.5
+    day_ok = dry & (vec_np[:, 68] < 0.5) & (~np.isin(lbl_out, protect_ids))
+    sealed_dark_sneak = (
+        dry & (vec_np[:, 68] > 0.5) & (vec_np[:, 7] < 0.5) & (vec_np[:, 12] > 0.01)
+        & (vec_np[:, 6] < 0.25) & (vec_np[:, col_torch] < 0.01) & (lbl_out == sneak_id)
+    )
+    aug_eat = (day_ok | sealed_dark_sneak) & (rng.random(n) < 0.015)
+    aug_dark_pt = sealed_dark_sneak & (~aug_eat) & (rng.random(n) < 0.05)
+
+    not_holding_meat = vec_np[:, hand_meat_cols].max(axis=1) < 0.5
+    neg_day_meat = (
+        day_ok & (~aug_eat) & (vec_np[:, 1] >= 0.90) & not_holding_meat
+        & (vec_np[:, col_beef] < 0.01) & (rng.random(n) < 0.02)
+    )
+    tasks = task_of_vectors(vec_np)
+    neg_day_torch = (
+        day_ok & (~aug_eat) & (tasks == TASK_INDEX["survive_day"])
+        & (vec_np[:, 7] > 0.5) & (vec_np[:, col_torch] < 0.01) & (rng.random(n) < 0.015)
+    )
+    if not (aug_eat.any() or aug_dark_pt.any() or neg_day_meat.any() or neg_day_torch.any()):
+        return labels_np
+
+    if aug_eat.any():
+        idxs = np.flatnonzero(aug_eat)
+        do_eat = rng.random(len(idxs)) < 0.5
+        for k, i in enumerate(idxs):
+            col_m, hand_m = meat_specs[int(rng.integers(0, len(meat_specs)))]
+            cnt = int(rng.integers(1, 5))
+            vec_np[i, 1] = float(rng.uniform(4.0, 14.5) / 20.0)
+            vec_np[i, 2] = 0.0
+            vec_np[i, col_m] = float(np.log1p(cnt) / 3.0)
+            if do_eat[k]:
+                vec_np[i, hand_base:hand_base + n_hand] = 0.0
+                vec_np[i, hand_m] = 1.0
+                mask_np[i, equip_meat_id] = False
+                mask_np[i, eat_id] = True
+                mask_np[i, equip_sword_id] = bool(vec_np[i, col_sword] > 0.01)
+                mask_np[i, equip_pick_id] = bool(vec_np[i, col_pick] > 0.01)
+                lbl_out[i] = eat_id
+            else:
+                if vec_np[i, hand_meat_cols].max() >= 0.5:
+                    vec_np[i, hand_base:hand_base + n_hand] = 0.0
+                    vec_np[i, hand_air] = 1.0
+                    mask_np[i, equip_sword_id] = bool(vec_np[i, col_sword] > 0.01)
+                    mask_np[i, equip_pick_id] = bool(vec_np[i, col_pick] > 0.01)
+                mask_np[i, equip_meat_id] = True
+                mask_np[i, eat_id] = False
+                lbl_out[i] = equip_meat_id
+
+    if aug_dark_pt.any():
+        p_idxs = np.flatnonzero(aug_dark_pt)
+        counts_t = rng.integers(1, 5, size=len(p_idxs))
+        vec_np[p_idxs, col_torch] = (np.log1p(counts_t) / 3.0).astype(np.float32)
+        mask_np[p_idxs, place_torch_id] = True
+        lbl_out[p_idxs] = place_torch_id
+
+    if neg_day_meat.any():
+        nm_idxs = np.flatnonzero(neg_day_meat)
+        vec_np[nm_idxs, col_beef] = float(np.log1p(2.0) / 3.0)
+        mask_np[nm_idxs, equip_meat_id] = True
+
+    if neg_day_torch.any():
+        nt_idxs = np.flatnonzero(neg_day_torch)
+        vec_np[nt_idxs, col_torch] = float(np.log1p(4.0) / 3.0)
+        mask_np[nt_idxs, place_torch_id] = True
+
+    obs["vec"] = torch.as_tensor(vec_np, dtype=obs["vec"].dtype, device=device)
+    obs["mask"] = torch.as_tensor(mask_np, dtype=obs["mask"].dtype, device=device)
+    return lbl_out
+
+
 def train_bc(data, model=None, arch="cnn", epochs=20, batch_size=256, lr=3e-4, device="cuda",
              balance=0.5, log_fn=print, val_frac=0.05, seed=0, weight_decay=1e-4,
              augment=True, sneak_cap=0.15, stuck_dropout=0.0, trb_cap=None,
@@ -585,13 +703,15 @@ def train_bc(data, model=None, arch="cnn", epochs=20, batch_size=256, lr=3e-4, d
                         if obs["vec"].shape[-1] >= ext_start + n_ext and n_ext:
                             obs["vec"][r_idx, ext_start:ext_start + n_ext] = 0.0
                         obs["vec"][r_idx, core_w - n_core + survive_id] = 1.0
+            mb_labels = data["labels"][mb]
             if augment and obs["vec"].shape[-1] >= 69:
-                _augment_night_inventory(obs, data["vec"][mb], data["labels"][mb], rng, device)
+                _augment_night_inventory(obs, data["vec"][mb], mb_labels, rng, device)
+                mb_labels = _augment_scarce_skills(obs, mb_labels, rng, device)
             if stuck_dropout > 0.0 and obs["vec"].shape[-1] > 15:
                 drop = torch.rand(obs["vec"].shape[0], device=device) < stuck_dropout
                 obs["vec"] = obs["vec"].clone()
                 obs["vec"][drop, 15] = 0.0
-            labels = torch.as_tensor(data["labels"][mb], device=device)
+            labels = torch.as_tensor(mb_labels, device=device)
             losses.append(bc_step(model, optimizer, obs, labels, class_w))
         scheduler.step()
         acc = evaluate_bc(model, data, val_idx, device)
