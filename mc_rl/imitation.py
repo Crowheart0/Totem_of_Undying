@@ -92,8 +92,10 @@ def survive_align_eligible(vec, labels, tasks=None):
     eat_ids = (MACRO_INDEX["equip_meat"], MACRO_INDEX["eat"])
     ok |= (tasks == TASK_INDEX["eat"]) & np.isin(labels, eat_ids)
     torch_mine_ids = (MACRO_INDEX["equip_pickaxe"], MACRO_INDEX["chop"])
+    dark_underground = (vec[:, 7] < 0.5) & (vec[:, 6] < 0.4)
     ok |= (tasks == TASK_INDEX["torch"]) & (
         (labels == MACRO_INDEX["craft_torch"])
+        | ((labels == MACRO_INDEX["place_torch"]) & dark_underground)
         | (np.isin(labels, torch_mine_ids) & has_pick & (~has_coal) & (~has_torch) & (ticks < 10400.0) & (dy > -1.5))
     )
     return ok
@@ -331,8 +333,11 @@ def _augment_night_inventory(obs, mb_vec, mb_lbl, rng, device):
     col_sword = inv_base + VECTOR_INVENTORY_ITEMS.index("wooden_sword")
     col_coal = inv_base + VECTOR_INVENTORY_ITEMS.index("coal")
     col_torch = inv_base + VECTOR_INVENTORY_ITEMS.index("torch")
+    col_beef = inv_base + VECTOR_INVENTORY_ITEMS.index("beef")
     hand_pick = hand_base + VECTOR_HAND_ITEMS.index("wooden_pickaxe")
     hand_sword = hand_base + VECTOR_HAND_ITEMS.index("wooden_sword")
+    hand_meat_cols = [hand_base + VECTOR_HAND_ITEMS.index(k)
+                      for k in ("beef", "porkchop", "cooked_beef", "cooked_porkchop")]
 
     dig_id = MACRO_INDEX["dig_down"]
     seal_id = MACRO_INDEX["seal_above"]
@@ -347,12 +352,20 @@ def _augment_night_inventory(obs, mb_vec, mb_lbl, rng, device):
     place_torch_id = MACRO_INDEX["place_torch"]
     equip_pick_id = MACRO_INDEX["equip_pickaxe"]
     equip_sword_id = MACRO_INDEX["equip_sword"]
+    equip_meat_id = MACRO_INDEX["equip_meat"]
 
     night_sh = (mb_vec[:, 68] > 0.5) & ((mb_lbl == dig_id) | (mb_lbl == seal_id) | (mb_lbl == sneak_id))
     aug_craft = night_sh & (rng.random(len(mb_lbl)) < 0.35)
     sealed_sneak = (mb_vec[:, 68] > 0.5) & (mb_vec[:, 7] < 0.5) & (mb_vec[:, 12] > 0.01) & (mb_lbl == sneak_id)
     aug_tch = sealed_sneak & (~aug_craft) & (mb_vec[:, col_torch] < 0.01) & (rng.random(len(mb_lbl)) < 0.25)
-    if not aug_craft.any() and not aug_tch.any():
+    # 饱腹满血入夜时即使包里带肉也保持潜行，避免强化 equip_meat 后在夜间误切肉打断潜行
+    well_fed = (mb_vec[:, 0] >= 0.95) & (mb_vec[:, 1] >= 0.95)
+    not_holding_meat = mb_vec[:, hand_meat_cols].max(axis=1) < 0.5
+    aug_meat = (
+        sealed_sneak & (~aug_craft) & (~aug_tch) & well_fed & not_holding_meat
+        & (mb_vec[:, col_beef] < 0.01) & (rng.random(len(mb_lbl)) < 0.20)
+    )
+    if not aug_craft.any() and not aug_tch.any() and not aug_meat.any():
         return
 
     vec_np = obs["vec"].detach().cpu().numpy().copy()
@@ -401,7 +414,10 @@ def _augment_night_inventory(obs, mb_vec, mb_lbl, rng, device):
                 mask_np[i, equip_pick_id] = False
 
     if aug_tch.any():
+        # 模拟“已插过 1 根火把、穴内已点亮（light=14/15）但包里仍剩 3 根火把”：
+        # 只在已点亮时保持 sneak 防死循环，保留暗穴（light=0）内一次性 place_torch 的响应能力。
         t_idxs = np.flatnonzero(aug_tch)
+        vec_np[t_idxs, 6] = float(14.0 / 15.0)
         vec_np[t_idxs, col_torch] = float(np.log1p(3.0) / 3.0)
         mask_np[t_idxs, place_torch_id] = True
         add_coal = rng.random(len(t_idxs)) < 0.5
@@ -411,6 +427,11 @@ def _augment_night_inventory(obs, mb_vec, mb_lbl, rng, device):
             vec_np[c_idxs, col_stick] = float(np.log1p(2.0) / 3.0)
             mask_np[c_idxs, craft_torch_id] = True
 
+    if aug_meat.any():
+        m_idxs = np.flatnonzero(aug_meat)
+        vec_np[m_idxs, col_beef] = float(np.log1p(2.0) / 3.0)
+        mask_np[m_idxs, equip_meat_id] = True
+
     obs["vec"] = torch.as_tensor(vec_np, dtype=obs["vec"].dtype, device=device)
     obs["mask"] = torch.as_tensor(mask_np, dtype=obs["mask"].dtype, device=device)
 
@@ -418,7 +439,7 @@ def _augment_night_inventory(obs, mb_vec, mb_lbl, rng, device):
 def train_bc(data, model=None, arch="cnn", epochs=20, batch_size=256, lr=3e-4, device="cuda",
              balance=0.5, log_fn=print, val_frac=0.05, seed=0, weight_decay=1e-4,
              augment=True, sneak_cap=0.15, stuck_dropout=0.0, trb_cap=None,
-             chop_boost=1.0, focus_vis_select=False, align_survive_onehot=0.0,
+             chop_boost=1.0, attack_boost=1.0, focus_vis_select=False, align_survive_onehot=0.0,
              post_craft_trb_frac=None, post_craft_wander_frac=None, transition_upsample=1):
     """带类别重加权的交叉熵。balance=0 不加权，1 完全按类别频率倒数加权。
 
@@ -514,9 +535,14 @@ def train_bc(data, model=None, arch="cnn", epochs=20, batch_size=256, lr=3e-4, d
                     target_idx = rng.choice(target_idx, size=max_keep, replace=False)
                     train_idx = np.concatenate([other_idx, target_idx])
 
-    # 仅在训练集上对稀缺关键转场动作（挖井、封顶、进食、火把等）适度上采样。
+    # 仅在训练集上对稀缺关键转场动作（挖井、封顶、进食、合成火把及暗穴插火把等）适度上采样。
     if transition_upsample and int(transition_upsample) > 1:
-        trans_idx = train_idx[np.isin(data["labels"][train_idx], list(TRANSITION_MACRO_IDS))]
+        tr_lbl = data["labels"][train_idx]
+        tr_vec = data["vec"][train_idx]
+        is_trans = np.isin(tr_lbl, list(TRANSITION_MACRO_IDS))
+        if tr_vec.shape[1] > 7:
+            is_trans |= (tr_lbl == MACRO_INDEX["place_torch"]) & (tr_vec[:, 7] < 0.5) & (tr_vec[:, 6] < 0.4)
+        trans_idx = train_idx[is_trans]
         if len(trans_idx) > 0:
             extra = np.tile(trans_idx, int(transition_upsample) - 1)
             train_idx = np.concatenate([train_idx, extra])
@@ -526,6 +552,8 @@ def train_bc(data, model=None, arch="cnn", epochs=20, batch_size=256, lr=3e-4, d
     weights = np.where(counts > 0, (1.0 / np.maximum(freq, 1e-6)) ** balance, 0.0)
     if chop_boost != 1.0 and counts[MACRO_INDEX["chop"]] > 0:
         weights[MACRO_INDEX["chop"]] *= float(chop_boost)
+    if attack_boost != 1.0 and counts[MACRO_INDEX["attack"]] > 0:
+        weights[MACRO_INDEX["attack"]] *= float(attack_boost)
     weights = weights / max((weights * freq).sum(), 1e-8)
     class_w = torch.as_tensor(weights, dtype=torch.float32, device=device)
     survive_id = TASK_INDEX["survive_day"]
@@ -694,7 +722,7 @@ def diagnose_bc_policy(model, data, idx, device, batch_size=1024):
 
 def run_dagger(vec, model, rounds, steps, tasks, seeds, run_dir, device="cuda", epochs=10,
                beta0=1.0, beta_decay=0.5, demo_paths=(), log_fn=print, task_weights=None, lr=3e-4,
-               balance=0.4, stuck_dropout=0.0, trb_cap=None, chop_boost=1.0,
+               balance=0.4, stuck_dropout=0.0, trb_cap=None, chop_boost=1.0, attack_boost=1.0,
                filter_student_trb=False, focus_vis_select=False, align_survive_onehot=0.0,
                only_success=False, post_craft_trb_frac=None, post_craft_wander_frac=None,
                transition_upsample=1):
@@ -715,7 +743,7 @@ def run_dagger(vec, model, rounds, steps, tasks, seeds, run_dir, device="cuda", 
         data = load_demos(paths)
         model, bc_hist = train_bc(data, model=model, epochs=epochs, device=device, log_fn=log_fn,
                                   lr=lr, balance=balance, stuck_dropout=stuck_dropout,
-                                  trb_cap=trb_cap, chop_boost=chop_boost,
+                                  trb_cap=trb_cap, chop_boost=chop_boost, attack_boost=attack_boost,
                                   focus_vis_select=focus_vis_select,
                                   align_survive_onehot=align_survive_onehot,
                                   post_craft_trb_frac=post_craft_trb_frac,

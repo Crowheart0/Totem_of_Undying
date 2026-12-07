@@ -901,7 +901,8 @@ class LearningTest(unittest.TestCase):
             (dict(base, meat=1.0, beef=1.0, food=20.0), "eat", "sprint_jump", False),
             (dict(base, wooden_pickaxe=1.0, coal=1.0, stick=1.0), "torch", "craft_torch", True),
             (dict(base, wooden_pickaxe=1.0, coal=0.0), "torch", "dig_down", False),
-            (dict(base, wooden_pickaxe=1.0, torch=1.0), "torch", "place_torch", False),
+            (dict(base, wooden_pickaxe=1.0, torch=1.0, sky=1.0, light=15.0), "torch", "place_torch", False),
+            (dict(base, wooden_pickaxe=1.0, torch=1.0, sky=0.0, light=0.0), "torch", "place_torch", True),
             (dict(base, ticks=100.0), "shelter", "dig_down", False),
         ]
         vec = np.stack([vectorize(s, TASK_INDEX[t]) for s, t, _, _ in rows])
@@ -959,13 +960,13 @@ class LearningTest(unittest.TestCase):
         base = snapshot(MockSurviveEnv(seed=1).reset(), mem)
         day_s = dict(base, ticks=2000.0, log=0.0, planks=0.0, crafting_table=0.0)
         night_dig_s = dict(base, ticks=11000.0, sky=1.0, sealed=0.0, dirt=3.0)
-        night_sneak_s = dict(base, ticks=13000.0, sky=0.0, sealed=1.0, dirt=2.0)
+        night_sneak_s = dict(base, ticks=13000.0, sky=0.0, sealed=1.0, light=0.0, dirt=2.0)
 
-        rows = ([day_s] * 20) + ([night_dig_s] * 40) + ([night_sneak_s] * 40)
+        rows = ([day_s] * 20) + ([night_dig_s] * 40) + ([night_sneak_s] * 60)
         vecs = np.stack([vectorize(s, TASK_INDEX["survive_day"]) for s in rows])
         masks = np.stack([action_mask(s) for s in rows])
         labels = np.array(
-            [MACRO_INDEX["forward"]] * 20 + [MACRO_INDEX["dig_down"]] * 40 + [MACRO_INDEX["sneak"]] * 40,
+            [MACRO_INDEX["forward"]] * 20 + [MACRO_INDEX["dig_down"]] * 40 + [MACRO_INDEX["sneak"]] * 60,
             dtype=np.int64,
         )
         obs = {
@@ -980,20 +981,26 @@ class LearningTest(unittest.TestCase):
         np.testing.assert_array_equal(out_mask[:20], masks[:20])
         # 所有样本真实标签仍为合法动作
         self.assertTrue(np.all(out_mask[np.arange(len(labels)), labels]))
-        # 夜间样本确实注入了未完成合成/工作台/火把，且与 mask 保持一致
+        # 夜间样本确实注入了未完成合成/工作台/已点亮火把/满饱腹带肉，且与 mask 保持一致
         inv_base = len(VECTOR_NAMES) + 2
         col_tbl = inv_base + VECTOR_INVENTORY_ITEMS.index("crafting_table")
         col_log = inv_base + VECTOR_INVENTORY_ITEMS.index("log")
         col_tch = inv_base + VECTOR_INVENTORY_ITEMS.index("torch")
+        col_beef = inv_base + VECTOR_INVENTORY_ITEMS.index("beef")
         self.assertGreater(int((out_vec[20:, col_tbl] > 0.01).sum()), 0)
         self.assertGreater(int((out_vec[20:, col_log] > 0.01).sum()), 0)
-        self.assertGreater(int((out_vec[60:, col_tch] > 0.01).sum()), 0)
+        tch_rows = out_vec[60:, col_tch] > 0.01
+        self.assertGreater(int(tch_rows.sum()), 0)
+        # 注入剩余火把的 sneak 样本应标为已点亮（light>=12），保留暗穴一次性插火把响应
+        self.assertTrue(np.all(out_vec[60:][tch_rows, 6] > 0.8))
+        self.assertGreater(int((out_vec[60:, col_beef] > 0.01).sum()), 0)
         np.testing.assert_array_equal(out_mask[20:, MACRO_INDEX["place_table"]], out_vec[20:, col_tbl] > 0.01)
         np.testing.assert_array_equal(out_mask[20:, MACRO_INDEX["craft_planks"]], out_vec[20:, col_log] > 0.01)
         np.testing.assert_array_equal(out_mask[60:, MACRO_INDEX["place_torch"]], out_vec[60:, col_tch] > 0.01)
+        np.testing.assert_array_equal(out_mask[60:, MACRO_INDEX["equip_meat"]], out_vec[60:, col_beef] > 0.01)
 
         # 带 augment=True 跑完整 train_bc 不产生 NaN
-        groups = np.array([1002] * 80 + [1001] * 20, dtype=np.int64)
+        groups = np.array([1002] * 100 + [1001] * 20, dtype=np.int64)
         data = {
             "vec": vecs,
             "pov": np.zeros((len(labels), 64, 64, 3), dtype=np.uint8),

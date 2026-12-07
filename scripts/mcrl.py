@@ -139,6 +139,7 @@ def cmd_bc(args):
                               balance=args.balance, lr=args.lr, seed=args.seed,
                               sneak_cap=args.sneak_cap, stuck_dropout=args.stuck_dropout,
                               trb_cap=args.trb_cap, chop_boost=args.chop_boost,
+                              attack_boost=args.attack_boost,
                               focus_vis_select=args.focus_vis_select,
                               align_survive_onehot=args.align_survive_onehot,
                               post_craft_trb_frac=args.post_craft_trb_frac,
@@ -178,6 +179,7 @@ def cmd_dagger(args):
                    demo_paths=args.demos or (), log_fn=log, lr=args.lr, balance=args.balance,
                    task_weights=json.loads(args.task_weights) if args.task_weights else None,
                    stuck_dropout=args.stuck_dropout, trb_cap=args.trb_cap, chop_boost=args.chop_boost,
+                   attack_boost=args.attack_boost,
                    filter_student_trb=args.filter_student_trb, focus_vis_select=args.focus_vis_select,
                    align_survive_onehot=args.align_survive_onehot, only_success=args.only_success,
                    post_craft_trb_frac=args.post_craft_trb_frac,
@@ -312,6 +314,7 @@ def main(argv=None):
     p.add_argument("--stuck-dropout", type=float, default=0.0)
     p.add_argument("--trb-cap", type=float, default=None, help="训练集 turn_right_big 占比上限")
     p.add_argument("--chop-boost", type=float, default=1.0, help="chop 类别额外权重倍数")
+    p.add_argument("--attack-boost", type=float, default=1.0, help="attack 类别额外权重倍数")
     p.add_argument("--focus-vis-select", action="store_true", help="选模纳入视觉瞄准技能召回")
     p.add_argument("--align-survive-onehot", type=float, default=0.0,
                    help="训练时将符合条件的子任务样本按该概率映射为 survive_day one-hot")
@@ -344,6 +347,7 @@ def main(argv=None):
     p.add_argument("--stuck-dropout", type=float, default=0.0)
     p.add_argument("--trb-cap", type=float, default=None)
     p.add_argument("--chop-boost", type=float, default=1.0)
+    p.add_argument("--attack-boost", type=float, default=1.0)
     p.add_argument("--filter-student-trb", action="store_true", help="丢弃学生步中老师输出的 turn_right_big")
     p.add_argument("--only-success", action="store_true", help="DAgger 仅保留成功局轨迹")
     p.add_argument("--focus-vis-select", action="store_true")
