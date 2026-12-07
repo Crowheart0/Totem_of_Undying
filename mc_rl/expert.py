@@ -289,7 +289,7 @@ class Expert:
     def sprint_jump(self, state, priv):
         if self.in_danger(state):
             return self.go_home(state, self.mem)
-        if state["stuck"] >= 2:
+        if state["stuck"] >= 2 and int(state["stuck"]) % 2 == 0:
             return "turn_right_big"
         if self._hazard_ahead(state, priv, sprint=True):
             return "turn_right_big"

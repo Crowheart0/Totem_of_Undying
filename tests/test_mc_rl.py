@@ -1011,6 +1011,16 @@ class LearningTest(unittest.TestCase):
         _model, history = train_bc(data, arch="mlp", epochs=2, device="cpu", log_fn=lambda *_: None, augment=True)
         self.assertTrue(np.isfinite(history[-1]["loss"]))
 
+    def test_sprint_jump_does_not_spin_lock_when_stuck(self):
+        from mc_rl.expert import Expert
+
+        exp = Expert()
+        exp.reset(get_task("eat"))
+        mem = EpisodeMemory()
+        base = snapshot(MockSurviveEnv(seed=1).reset(), mem)
+        self.assertEqual(exp.sprint_jump(dict(base, stuck=2.0), None), "turn_right_big")
+        self.assertEqual(exp.sprint_jump(dict(base, stuck=3.0), None), "sprint_jump")
+
     @solution
     def test_bc_then_ppo_smoke(self):
         from mc_rl.imitation import collect, train_bc
