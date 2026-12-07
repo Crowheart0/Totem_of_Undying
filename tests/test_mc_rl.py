@@ -459,6 +459,120 @@ class TaskEnvTest(unittest.TestCase):
         self.assertEqual(expert.craft_chain(state, want_tools=True), "craft_table")
         self.assertEqual(expert.craft_chain(dict(state, planks=6.0), want_tools=True), "craft_table")
 
+    def test_expert_prefers_in_fov_unoccluded_tree(self):
+        from mc_rl.privileged import GRID_CELLS, grid_index
+
+        expert = Expert(seed=0)
+        expert.reset(get_task("wood"))
+        grid = np.ones(GRID_CELLS, dtype=np.int8)
+        for gx in range(-10, 11):
+            for gz in range(-10, 11):
+                grid[grid_index(gx, -1, gz)] = 4  # 脚下为平地泥土
+        # 身后 3 格有一棵树（视野外），正前方 5 格有一棵清晰可见的树
+        grid[grid_index(0, 1, -3)] = 2
+        grid[grid_index(0, 1, 5)] = 2
+        state = {
+            "x": 0.5, "y": 64.0, "z": 0.5, "yaw": 0.0, "pitch": 0.0,
+            "air": 300.0, "dy": 0.0, "sky": 1.0, "stuck": 0.0,
+            "log": 0.0, "cobblestone": 0.0, "coal": 0.0,
+        }
+        priv = {"grid": grid, "logs": [(0.0, 1.5, -3.0), (0.0, 1.5, 5.0)], "entities": [], "ray": None}
+        # 应直走去砍视野内可见的树，而不是回头追身后的树
+        self.assertEqual(expert.chop_toward(state, priv), "forward")
+
+        # 若正前方 3 格的树被土坡挡住，应优先转向左侧视野内 5 格的无遮挡树
+        grid2 = np.ones(GRID_CELLS, dtype=np.int8)
+        for gx in range(-10, 11):
+            for gz in range(-10, 11):
+                grid2[grid_index(gx, -1, gz)] = 4
+        grid2[grid_index(0, 1, 2)] = 4  # 实心土墙挡住 (0, 1.5, 3)
+        grid2[grid_index(0, 2, 2)] = 4
+        grid2[grid_index(0, 1, 3)] = 2
+        grid2[grid_index(2, 1, 4)] = 2  # 左前方无遮挡树（yaw ≈ -26.6°）
+        priv2 = {"grid": grid2, "logs": [(0.0, 1.5, 3.0), (2.0, 1.5, 4.0)], "entities": [], "ray": None}
+        self.assertEqual(expert.chop_toward(state, priv2), "turn_left")
+
+    def test_expert_torch_subtask_handles_missing_sticks_and_bounded_dig(self):
+        from mc_rl.privileged import GRID_CELLS, grid_index
+
+        env = TaskEnv(make_base_factory("mock"), expert=Expert())
+        try:
+            env.reset("torch")
+            # 有木镐和煤但缺木棍：有木板先做木棍，没木板先做木板
+            env.state.update(wooden_pickaxe=1.0, coal=1.0, stick=0.0, planks=2.0, log=0.0, torch=0.0)
+            self.assertEqual(MACROS[env.expert_action()], "craft_stick")
+            env.state.update(planks=0.0, log=1.0)
+            self.assertEqual(MACROS[env.expert_action()], "craft_planks")
+            # 有木棍直接合成火把
+            env.state.update(stick=1.0)
+            self.assertEqual(MACROS[env.expert_action()], "craft_torch")
+            # 临水时不得盲目向下 dig_down
+            env.state.update(coal=0.0, hand="wooden_pickaxe")
+            grid = np.ones(GRID_CELLS, dtype=np.int8)
+            grid[grid_index(0, -1, 0)] = 4
+            grid[grid_index(1, -1, 0)] = 7  # 紧邻水体
+            env.priv = {"grid": grid, "logs": [], "entities": [], "ray": None}
+            self.assertNotEqual(MACROS[env.expert_action()], "dig_down")
+        finally:
+            env.close()
+
+    def test_expert_survival_opportunistic_coal_and_shelter_torch(self):
+        from mc_rl.privileged import GRID_CELLS, grid_index
+
+        env = TaskEnv(make_base_factory("mock"), expert=Expert())
+        try:
+            env.reset("survive_day")
+            env.mem.ticks = 9500  # 停猎后、入夜前空窗
+            env.state.update(
+                ticks=9500.0, sun=1.0, sky=1.0, air=300.0, life=20.0, food=20.0,
+                wooden_sword=1.0, wooden_pickaxe=1.0, meat=4.0, stick=1.0, coal=0.0, torch=0.0,
+                hand="wooden_sword", x=0.5, y=64.0, z=0.5, yaw=0.0, pitch=0.0,
+            )
+            grid = np.ones(GRID_CELLS, dtype=np.int8)
+            grid[grid_index(0, 1, 3)] = 6  # 地表可达煤矿
+            env.priv = {"grid": grid, "logs": [], "entities": [], "ray": None, "grid_offset": (-0.5, 0.0, -0.5)}
+            self.assertEqual(MACROS[env.expert_action()], "equip_pickaxe")
+            # 采到煤后在 10400 刻前直接合成火把
+            env.state.update(coal=1.0, hand="wooden_pickaxe")
+            self.assertEqual(MACROS[env.expert_action()], "craft_torch")
+            # 入夜封顶完成后，有火把先插火把照明再蹲守
+            env.expert.shaft_anchor = (0.5, 67.0, 0.5)
+            env.mem.ticks = 12000
+            env.state.update(ticks=12000.0, y=64.0, sky=0.0, sealed=1.0, torch=4.0, coal=0.0)
+            self.assertEqual(MACROS[env.expert_action()], "place_torch")
+            env.state.update(torch=0.0)
+            self.assertEqual(MACROS[env.expert_action()], "sneak")
+        finally:
+            env.close()
+
+    def test_expert_hunt_skips_far_animals_and_avoids_swinging_through_stone(self):
+        from mc_rl.privileged import GRID_CELLS, grid_index
+
+        expert = Expert(seed=0)
+        expert.reset(get_task("hunt"))
+        grid = np.ones(GRID_CELLS, dtype=np.int8)
+        for gx in range(-10, 11):
+            for gz in range(-10, 11):
+                grid[grid_index(gx, -1, gz)] = 4
+        state = {
+            "x": 0.5, "y": 64.0, "z": 0.5, "yaw": 0.0, "pitch": 0.0,
+            "air": 300.0, "dy": 0.0, "sky": 1.0, "stuck": 0.0, "ticks": 100.0,
+            "wooden_sword": 1.0, "hand": "wooden_sword", "raw_meat": 0.0, "meat": 0.0,
+        }
+        # 22 格外的动物在 64×64 中不可分辨：应退化为稳定 wander 而非锁目标转向
+        priv_far = {
+            "grid": grid, "logs": [], "ray": None,
+            "entities": [{"name": "Cow", "dx": 22.0, "dy": 0.0, "dz": 0.0}],
+        }
+        self.assertEqual(expert.hunt(state, priv_far), "forward")
+        # 隔着石头不挥剑
+        priv_stone = {
+            "grid": grid, "logs": [],
+            "entities": [{"name": "Cow", "dx": 0.0, "dy": 0.0, "dz": 2.5}],
+            "ray": {"hit": "block", "type": "stone", "distance": 1.2},
+        }
+        self.assertNotEqual(expert.hunt(state, priv_stone), "attack")
+
 
 class MyTaskTest(unittest.TestCase):
     def test_my_task_is_a_valid_score_table(self):
@@ -733,6 +847,72 @@ class LearningTest(unittest.TestCase):
         self.assertEqual(history[0]["val_samples"], n_val)
         self.assertLessEqual(history[0]["train_samples"], 50)
         self.assertTrue(np.isfinite(history[-1]["val_vis_skill_acc"]))
+
+    def test_survive_align_eligible_blocks_eat_sprint_torch_dig_and_shelter(self):
+        from mc_rl.features import vectorize
+        from mc_rl.imitation import CRAFT_SKILL_MACROS, SKILL_MACROS, survive_align_eligible
+        from mc_rl.tasks import TASK_INDEX
+
+        self.assertIn("craft_torch", SKILL_MACROS)
+        self.assertIn("craft_torch", CRAFT_SKILL_MACROS)
+
+        mem = EpisodeMemory()
+        base = snapshot(MockSurviveEnv(seed=1).reset(), mem)
+        rows = [
+            (dict(base, ticks=5000.0), "nightfall", "dig_down", True),
+            (dict(base, log=1.0), "wood", "chop", True),
+            (dict(base, log=4.0), "wood", "chop", False),
+            (dict(base, wooden_sword=1.0, ticks=3000.0), "hunt", "attack", True),
+            (dict(base, wooden_sword=0.0, ticks=3000.0), "hunt", "forward", False),
+            (dict(base, meat=1.0, beef=1.0, food=14.0), "eat", "eat", True),
+            (dict(base, meat=1.0, beef=1.0, food=20.0), "eat", "sprint_jump", False),
+            (dict(base, wooden_pickaxe=1.0, coal=1.0, stick=1.0), "torch", "craft_torch", True),
+            (dict(base, wooden_pickaxe=1.0, coal=0.0), "torch", "dig_down", False),
+            (dict(base, wooden_pickaxe=1.0, torch=1.0), "torch", "place_torch", False),
+            (dict(base, ticks=100.0), "shelter", "dig_down", False),
+        ]
+        vec = np.stack([vectorize(s, TASK_INDEX[t]) for s, t, _, _ in rows])
+        labels = np.array([MACRO_INDEX[m] for _, _, m, _ in rows], dtype=np.int64)
+        expected = [ok for _, _, _, ok in rows]
+        self.assertEqual(list(survive_align_eligible(vec, labels)), expected)
+
+    def test_train_bc_cleaning_upsample_and_diag_report(self):
+        from mc_rl.features import vectorize
+        from mc_rl.imitation import train_bc
+        from mc_rl.macros import NUM_MACROS
+        from mc_rl.tasks import TASK_INDEX
+
+        mem = EpisodeMemory()
+        base = snapshot(MockSurviveEnv(seed=1).reset(), mem)
+        crafted_day = vectorize(dict(base, wooden_sword=1.0, wooden_pickaxe=1.0, ticks=5000.0), TASK_INDEX["survive_day"])
+        night_dig = vectorize(dict(base, ticks=11000.0, dirt=3.0), TASK_INDEX["survive_day"])
+        vecs = np.stack([crafted_day] * 100 + [night_dig] * 10 + [crafted_day] * 10 + [night_dig] * 10)
+        labels = np.array(
+            [MACRO_INDEX["turn_right_big"]] * 100
+            + [MACRO_INDEX["dig_down"]] * 10
+            + [MACRO_INDEX["forward"]] * 10
+            + [MACRO_INDEX["dig_down"]] * 10,
+            dtype=np.int64,
+        )
+        groups = np.array([1002] * 110 + [1001] * 20, dtype=np.int64)
+        data = {
+            "vec": vecs,
+            "pov": np.zeros((len(labels), 64, 64, 3), dtype=np.uint8),
+            "mask": np.ones((len(labels), NUM_MACROS), dtype=bool),
+            "labels": labels,
+            "groups": groups,
+        }
+        _model, history = train_bc(
+            data, arch="mlp", epochs=2, device="cpu", log_fn=lambda *_: None,
+            sneak_cap=None, post_craft_trb_frac=0.2, transition_upsample=3, augment=False,
+        )
+        # 训练集 100 条 post-craft trb -> 20 条，10 条 dig_down × 3 -> 30 条，共 50 条
+        self.assertEqual(history[0]["train_samples"], 50)
+        self.assertEqual(history[0]["val_samples"], 20)
+        best = max((h for h in history if h.get("best")), key=lambda h: h["epoch"])
+        self.assertIn("diag", best)
+        for k in ("day_ent", "night_ent", "day_trb_pred"):
+            self.assertIn(k, best["diag"])
 
     @solution
     def test_bc_then_ppo_smoke(self):
