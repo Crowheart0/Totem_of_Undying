@@ -332,7 +332,7 @@ class Expert:
             score += 2.0
         return score
 
-    def _reachable_blocks(self, state, priv, kinds, max_horiz=None):
+    def _reachable_blocks(self, state, priv, kinds, max_horiz=None, require_clear=False):
         points = (priv or {}).get("logs") if kinds == ("log",) else self._blocks(priv, kinds)
         reachable = []
         for point in points or ():
@@ -342,6 +342,8 @@ class Expert:
                 continue
             key = self._key(state, point)
             if key not in self.blacklist and self.attempts.get(key, 0) <= 30:
+                if require_clear and not self._line_of_sight(state, priv, point)[0]:
+                    continue
                 reachable.append(point)
         return reachable
 
@@ -944,7 +946,7 @@ class Expert:
                 step = self._craft_torch_step(state, priv, allow_chop=False)
                 if step:
                     return step
-            elif self._reachable_blocks(state, priv, ("coal_ore",), max_horiz=8.0):
+            elif self._reachable_blocks(state, priv, ("coal_ore",), max_horiz=8.0, require_clear=True):
                 if state["hand"] != "wooden_pickaxe":
                     return "equip_pickaxe"
                 return self.chop_toward(state, priv, kinds=("coal_ore",))
