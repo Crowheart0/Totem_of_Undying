@@ -414,10 +414,10 @@ def _augment_night_inventory(obs, mb_vec, mb_lbl, rng, device):
                 mask_np[i, equip_pick_id] = False
 
     if aug_tch.any():
-        # 模拟“已插过 1 根火把、穴内已点亮（light=14/15）但包里仍剩 3 根火把”：
-        # 只在已点亮时保持 sneak 防死循环，保留暗穴（light=0）内一次性 place_torch 的响应能力。
+        # 模拟“已插过 1 根火把、place_torch 把俯仰角压到 +60° 后包里仍剩 3 根火把”：
+        # MineRL 密闭井内 light_level 恒为 0，真实可观测自终止信号是 pitch（seal_above 后为 -70°，place_torch 后为 +60°）。
         t_idxs = np.flatnonzero(aug_tch)
-        vec_np[t_idxs, 6] = float(14.0 / 15.0)
+        vec_np[t_idxs, 8] = float(60.0 / 90.0)
         vec_np[t_idxs, col_torch] = float(np.log1p(3.0) / 3.0)
         mask_np[t_idxs, place_torch_id] = True
         add_coal = rng.random(len(t_idxs)) < 0.5
@@ -485,19 +485,21 @@ def _augment_scarce_skills(obs, labels_np, rng, device):
 
     dry = vec_np[:, 67] < 0.5
     day_ok = dry & (vec_np[:, 68] < 0.5) & (~np.isin(lbl_out, protect_ids))
-    sealed_dark_sneak = (
+    # 刚封顶完成（seal_above 后 pitch=-70°，抬头看井顶）且未插过火把：唯一触发暗穴一次性 place_torch 的时机；
+    # place_torch 执行后 pitch 变为 +60°，由 _augment_night_inventory 负责锚定回 sneak，形成物理自终止闭环。
+    sealed_just_roofed = (
         dry & (vec_np[:, 68] > 0.5) & (vec_np[:, 7] < 0.5) & (vec_np[:, 12] > 0.01)
-        & (vec_np[:, 6] < 0.25) & (vec_np[:, col_torch] < 0.01) & (lbl_out == sneak_id)
+        & (vec_np[:, 8] < -0.3) & (vec_np[:, col_torch] < 0.01) & (lbl_out == sneak_id)
     )
-    aug_eat = (day_ok | sealed_dark_sneak) & (rng.random(n) < 0.015)
-    aug_dark_pt = sealed_dark_sneak & (~aug_eat) & (rng.random(n) < 0.05)
+    aug_eat = (day_ok | sealed_just_roofed) & (rng.random(n) < 0.015)
+    aug_dark_pt = sealed_just_roofed & (~aug_eat) & (rng.random(n) < 0.05)
 
+    tasks = task_of_vectors(vec_np)
     not_holding_meat = vec_np[:, hand_meat_cols].max(axis=1) < 0.5
     neg_day_meat = (
-        day_ok & (~aug_eat) & (vec_np[:, 1] >= 0.90) & not_holding_meat
+        day_ok & (~aug_eat) & (tasks != TASK_INDEX["eat"]) & (vec_np[:, 1] >= 0.975) & not_holding_meat
         & (vec_np[:, col_beef] < 0.01) & (rng.random(n) < 0.02)
     )
-    tasks = task_of_vectors(vec_np)
     neg_day_torch = (
         day_ok & (~aug_eat) & (tasks == TASK_INDEX["survive_day"])
         & (vec_np[:, 7] > 0.5) & (vec_np[:, col_torch] < 0.01) & (rng.random(n) < 0.015)
@@ -511,7 +513,8 @@ def _augment_scarce_skills(obs, labels_np, rng, device):
         for k, i in enumerate(idxs):
             col_m, hand_m = meat_specs[int(rng.integers(0, len(meat_specs)))]
             cnt = int(rng.integers(1, 5))
-            vec_np[i, 1] = float(rng.uniform(4.0, 14.5) / 20.0)
+            hi_food = 19.2 if tasks[i] == TASK_INDEX["eat"] else 15.0
+            vec_np[i, 1] = float(rng.uniform(4.0, hi_food) / 20.0)
             vec_np[i, 2] = 0.0
             vec_np[i, col_m] = float(np.log1p(cnt) / 3.0)
             if do_eat[k]:

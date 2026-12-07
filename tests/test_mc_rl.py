@@ -991,8 +991,8 @@ class LearningTest(unittest.TestCase):
         self.assertGreater(int((out_vec[20:, col_log] > 0.01).sum()), 0)
         tch_rows = out_vec[60:, col_tch] > 0.01
         self.assertGreater(int(tch_rows.sum()), 0)
-        # 注入剩余火把的 sneak 样本应标为已点亮（light>=12），保留暗穴一次性插火把响应
-        self.assertTrue(np.all(out_vec[60:][tch_rows, 6] > 0.8))
+        # 注入剩余火把的 sneak 样本应将 pitch 标为 +60°（已插过火把俯视状态），保留封顶后抬头 -70° 一次性插火把响应
+        self.assertTrue(np.all(out_vec[60:][tch_rows, 8] > 0.5))
         self.assertGreater(int((out_vec[60:, col_beef] > 0.01).sum()), 0)
         np.testing.assert_array_equal(out_mask[20:, MACRO_INDEX["place_table"]], out_vec[20:, col_tbl] > 0.01)
         np.testing.assert_array_equal(out_mask[20:, MACRO_INDEX["craft_planks"]], out_vec[20:, col_log] > 0.01)
@@ -1032,7 +1032,7 @@ class LearningTest(unittest.TestCase):
         mem = EpisodeMemory()
         base = snapshot(MockSurviveEnv(seed=1).reset(), mem)
         day_s = dict(base, ticks=3000.0, sky=1.0, food=20.0, life=20.0, beef=0.0, torch=0.0)
-        dark_s = dict(base, ticks=13000.0, sky=0.0, sealed=1.0, light=0.0, food=20.0, life=20.0, torch=0.0)
+        dark_s = dict(base, ticks=13000.0, sky=0.0, sealed=1.0, light=0.0, pitch=-70.0, food=20.0, life=20.0, torch=0.0)
         rows = ([day_s] * 400) + ([dark_s] * 400)
         vecs = np.stack([vectorize(s, TASK_INDEX["survive_day"]) for s in rows])
         masks = np.stack([action_mask(s) for s in rows])
@@ -1043,17 +1043,17 @@ class LearningTest(unittest.TestCase):
         out_mask = obs["mask"].numpy()
         # 所有重标后的动作均满足 mask 为 True
         self.assertTrue(np.all(out_mask[np.arange(len(out_lbl)), out_lbl]))
-        # 确实生成了 equip_meat、eat 与暗穴 place_torch
+        # 确实生成了 equip_meat、eat 与封顶后暗穴 place_torch
         em_rows = out_lbl == MACRO_INDEX["equip_meat"]
         eat_rows = out_lbl == MACRO_INDEX["eat"]
         pt_rows = out_lbl == MACRO_INDEX["place_torch"]
         self.assertGreater(int(em_rows.sum()), 0)
         self.assertGreater(int(eat_rows.sum()), 0)
         self.assertGreater(int(pt_rows.sum()), 0)
-        # 所有进食样本都是饥饿状态，所有插火把样本都在暗穴内（不在白天露天）
+        # 所有进食样本都是饥饿状态，所有插火把样本都在刚封顶暗穴抬头状态（pitch<-27°，不在白天露天）
         self.assertTrue(np.all(out_vec[em_rows | eat_rows, 1] < 0.8))
         self.assertTrue(np.all(out_vec[pt_rows, 7] < 0.5))
-        self.assertTrue(np.all(out_vec[pt_rows, 6] < 0.25))
+        self.assertTrue(np.all(out_vec[pt_rows, 8] < -0.3))
 
     @solution
     def test_bc_then_ppo_smoke(self):
