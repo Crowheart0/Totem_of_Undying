@@ -41,7 +41,7 @@ CRAFT_SKILL_MACROS = (
 )
 CRAFT_SKILL_IDS = frozenset(MACRO_INDEX[name] for name in CRAFT_SKILL_MACROS)
 TRANSITION_MACROS = (
-    "dig_down", "seal_above", "equip_pickaxe", "equip_meat", "eat", "craft_torch", "place_torch",
+    "dig_down", "seal_above", "equip_pickaxe", "equip_meat", "eat", "craft_torch",
 )
 TRANSITION_MACRO_IDS = frozenset(MACRO_INDEX[name] for name in TRANSITION_MACROS)
 
@@ -310,6 +310,111 @@ def load_demos(paths, drop_tasks=(), drop_from=()):
     return {key: np.concatenate(value) for key, value in parts.items()}
 
 
+def _augment_night_inventory(obs, mb_vec, mb_lbl, rng, device):
+    """夜间避难因果不变性增强（仅修改输入 vec/mask，不改专家标签）。
+
+    在入夜（shelter_time=1）且真实动作为 dig_down / seal_above / sneak 的样本上，
+    随机注入白天残留的未完成合成物（原木/木板/木棍/未放下的工作台/剩余火把等）并同步更新动作掩码，
+    让纯贪心策略学会：入夜后避难优先级严格高于一切合成与放置，消除夜间 place_table / craft_planks 死锁。
+    """
+    from mc_rl.features import VECTOR_HAND_ITEMS, VECTOR_INVENTORY_ITEMS, VECTOR_NAMES
+
+    if obs["vec"].shape[-1] < 69:
+        return
+    inv_base = len(VECTOR_NAMES) + 2
+    hand_base = inv_base + len(VECTOR_INVENTORY_ITEMS)
+    col_log = inv_base + VECTOR_INVENTORY_ITEMS.index("log")
+    col_planks = inv_base + VECTOR_INVENTORY_ITEMS.index("planks")
+    col_stick = inv_base + VECTOR_INVENTORY_ITEMS.index("stick")
+    col_table = inv_base + VECTOR_INVENTORY_ITEMS.index("crafting_table")
+    col_pick = inv_base + VECTOR_INVENTORY_ITEMS.index("wooden_pickaxe")
+    col_sword = inv_base + VECTOR_INVENTORY_ITEMS.index("wooden_sword")
+    col_coal = inv_base + VECTOR_INVENTORY_ITEMS.index("coal")
+    col_torch = inv_base + VECTOR_INVENTORY_ITEMS.index("torch")
+    hand_pick = hand_base + VECTOR_HAND_ITEMS.index("wooden_pickaxe")
+    hand_sword = hand_base + VECTOR_HAND_ITEMS.index("wooden_sword")
+
+    dig_id = MACRO_INDEX["dig_down"]
+    seal_id = MACRO_INDEX["seal_above"]
+    sneak_id = MACRO_INDEX["sneak"]
+    craft_planks_id = MACRO_INDEX["craft_planks"]
+    craft_stick_id = MACRO_INDEX["craft_stick"]
+    craft_table_id = MACRO_INDEX["craft_table"]
+    craft_torch_id = MACRO_INDEX["craft_torch"]
+    craft_pick_id = MACRO_INDEX["craft_pickaxe"]
+    craft_sword_id = MACRO_INDEX["craft_sword"]
+    place_table_id = MACRO_INDEX["place_table"]
+    place_torch_id = MACRO_INDEX["place_torch"]
+    equip_pick_id = MACRO_INDEX["equip_pickaxe"]
+    equip_sword_id = MACRO_INDEX["equip_sword"]
+
+    night_sh = (mb_vec[:, 68] > 0.5) & ((mb_lbl == dig_id) | (mb_lbl == seal_id) | (mb_lbl == sneak_id))
+    aug_craft = night_sh & (rng.random(len(mb_lbl)) < 0.35)
+    sealed_sneak = (mb_vec[:, 68] > 0.5) & (mb_vec[:, 7] < 0.5) & (mb_vec[:, 12] > 0.01) & (mb_lbl == sneak_id)
+    aug_tch = sealed_sneak & (~aug_craft) & (mb_vec[:, col_torch] < 0.01) & (rng.random(len(mb_lbl)) < 0.25)
+    if not aug_craft.any() and not aug_tch.any():
+        return
+
+    vec_np = obs["vec"].detach().cpu().numpy().copy()
+    mask_np = obs["mask"].detach().cpu().numpy().copy()
+
+    if aug_craft.any():
+        idxs = np.flatnonzero(aug_craft)
+        # 一半模拟“未合成完的木头/木板/木棍”，一半模拟“背包卡着工作台（含白天俯视 50° 放置失败后入夜）”
+        is_tbl = rng.random(len(idxs)) < 0.5
+        for k, i in enumerate(idxs):
+            near = bool(vec_np[i, 13] > 0.5)
+            has_coal = bool(vec_np[i, col_coal] > 0.01)
+            if not is_tbl[k]:
+                log_n = int(rng.integers(1, 7))
+                plk_n = int(rng.integers(0, 13))
+                stk_n = int(rng.integers(0, 5))
+                vec_np[i, col_log] = float(np.log1p(log_n) / 3.0)
+                vec_np[i, col_planks] = float(np.log1p(plk_n) / 3.0)
+                vec_np[i, col_stick] = float(np.log1p(stk_n) / 3.0)
+                mask_np[i, craft_planks_id] = True
+                mask_np[i, craft_stick_id] = plk_n >= 2
+                mask_np[i, craft_table_id] = plk_n >= 4
+                mask_np[i, craft_pick_id] = near and plk_n >= 3 and stk_n >= 2
+                mask_np[i, craft_sword_id] = near and plk_n >= 2 and stk_n >= 1
+                mask_np[i, craft_torch_id] = has_coal and stk_n >= 1
+            else:
+                plk_n = int(rng.integers(0, 9))
+                stk_n = int(rng.integers(0, 5))
+                vec_np[i, col_table] = float(np.log1p(1.0) / 3.0)
+                vec_np[i, col_planks] = float(np.log1p(plk_n) / 3.0)
+                vec_np[i, col_stick] = float(np.log1p(stk_n) / 3.0)
+                mask_np[i, place_table_id] = True
+                mask_np[i, craft_stick_id] = plk_n >= 2
+                mask_np[i, craft_table_id] = plk_n >= 4
+                mask_np[i, craft_pick_id] = near and plk_n >= 3 and stk_n >= 2
+                mask_np[i, craft_sword_id] = near and plk_n >= 2 and stk_n >= 1
+                mask_np[i, craft_torch_id] = has_coal and stk_n >= 1
+                # 白天原地放置工作台失败会把俯仰角停在 50°，入夜首铲 dig_down 也必须照常接管
+                if mb_lbl[i] == dig_id and vec_np[i, 7] > 0.5 and rng.random() < 0.35:
+                    vec_np[i, 8] = float(50.0 / 90.0)
+            # 当手头未拿工具时，以 70% 概率将工具置 0，模拟白天尚未做出剑/镐就入夜的情形
+            if vec_np[i, hand_sword] < 0.5 and vec_np[i, hand_pick] < 0.5 and rng.random() < 0.7:
+                vec_np[i, col_sword] = 0.0
+                vec_np[i, col_pick] = 0.0
+                mask_np[i, equip_sword_id] = False
+                mask_np[i, equip_pick_id] = False
+
+    if aug_tch.any():
+        t_idxs = np.flatnonzero(aug_tch)
+        vec_np[t_idxs, col_torch] = float(np.log1p(3.0) / 3.0)
+        mask_np[t_idxs, place_torch_id] = True
+        add_coal = rng.random(len(t_idxs)) < 0.5
+        if add_coal.any():
+            c_idxs = t_idxs[add_coal]
+            vec_np[c_idxs, col_coal] = float(np.log1p(1.0) / 3.0)
+            vec_np[c_idxs, col_stick] = float(np.log1p(2.0) / 3.0)
+            mask_np[c_idxs, craft_torch_id] = True
+
+    obs["vec"] = torch.as_tensor(vec_np, dtype=obs["vec"].dtype, device=device)
+    obs["mask"] = torch.as_tensor(mask_np, dtype=obs["mask"].dtype, device=device)
+
+
 def train_bc(data, model=None, arch="cnn", epochs=20, batch_size=256, lr=3e-4, device="cuda",
              balance=0.5, log_fn=print, val_frac=0.05, seed=0, weight_decay=1e-4,
              augment=True, sneak_cap=0.15, stuck_dropout=0.0, trb_cap=None,
@@ -452,6 +557,8 @@ def train_bc(data, model=None, arch="cnn", epochs=20, batch_size=256, lr=3e-4, d
                         if obs["vec"].shape[-1] >= ext_start + n_ext and n_ext:
                             obs["vec"][r_idx, ext_start:ext_start + n_ext] = 0.0
                         obs["vec"][r_idx, core_w - n_core + survive_id] = 1.0
+            if augment and obs["vec"].shape[-1] >= 69:
+                _augment_night_inventory(obs, data["vec"][mb], data["labels"][mb], rng, device)
             if stuck_dropout > 0.0 and obs["vec"].shape[-1] > 15:
                 drop = torch.rand(obs["vec"].shape[0], device=device) < stuck_dropout
                 obs["vec"] = obs["vec"].clone()

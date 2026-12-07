@@ -947,6 +947,63 @@ class LearningTest(unittest.TestCase):
         for k in ("day_ent", "night_ent", "day_trb_pred"):
             self.assertIn(k, best["diag"])
 
+    def test_night_inventory_augmentation_preserves_day_and_label_masks(self):
+        import torch
+
+        from mc_rl.features import VECTOR_INVENTORY_ITEMS, VECTOR_NAMES, vectorize
+        from mc_rl.imitation import _augment_night_inventory, train_bc
+        from mc_rl.macros import NUM_MACROS, action_mask
+        from mc_rl.tasks import TASK_INDEX
+
+        mem = EpisodeMemory()
+        base = snapshot(MockSurviveEnv(seed=1).reset(), mem)
+        day_s = dict(base, ticks=2000.0, log=0.0, planks=0.0, crafting_table=0.0)
+        night_dig_s = dict(base, ticks=11000.0, sky=1.0, sealed=0.0, dirt=3.0)
+        night_sneak_s = dict(base, ticks=13000.0, sky=0.0, sealed=1.0, dirt=2.0)
+
+        rows = ([day_s] * 20) + ([night_dig_s] * 40) + ([night_sneak_s] * 40)
+        vecs = np.stack([vectorize(s, TASK_INDEX["survive_day"]) for s in rows])
+        masks = np.stack([action_mask(s) for s in rows])
+        labels = np.array(
+            [MACRO_INDEX["forward"]] * 20 + [MACRO_INDEX["dig_down"]] * 40 + [MACRO_INDEX["sneak"]] * 40,
+            dtype=np.int64,
+        )
+        obs = {
+            "vec": torch.as_tensor(vecs.copy()),
+            "mask": torch.as_tensor(masks.copy()),
+        }
+        _augment_night_inventory(obs, vecs, labels, np.random.default_rng(0), "cpu")
+        out_vec = obs["vec"].numpy()
+        out_mask = obs["mask"].numpy()
+        # 白天样本完全不动
+        np.testing.assert_array_equal(out_vec[:20], vecs[:20])
+        np.testing.assert_array_equal(out_mask[:20], masks[:20])
+        # 所有样本真实标签仍为合法动作
+        self.assertTrue(np.all(out_mask[np.arange(len(labels)), labels]))
+        # 夜间样本确实注入了未完成合成/工作台/火把，且与 mask 保持一致
+        inv_base = len(VECTOR_NAMES) + 2
+        col_tbl = inv_base + VECTOR_INVENTORY_ITEMS.index("crafting_table")
+        col_log = inv_base + VECTOR_INVENTORY_ITEMS.index("log")
+        col_tch = inv_base + VECTOR_INVENTORY_ITEMS.index("torch")
+        self.assertGreater(int((out_vec[20:, col_tbl] > 0.01).sum()), 0)
+        self.assertGreater(int((out_vec[20:, col_log] > 0.01).sum()), 0)
+        self.assertGreater(int((out_vec[60:, col_tch] > 0.01).sum()), 0)
+        np.testing.assert_array_equal(out_mask[20:, MACRO_INDEX["place_table"]], out_vec[20:, col_tbl] > 0.01)
+        np.testing.assert_array_equal(out_mask[20:, MACRO_INDEX["craft_planks"]], out_vec[20:, col_log] > 0.01)
+        np.testing.assert_array_equal(out_mask[60:, MACRO_INDEX["place_torch"]], out_vec[60:, col_tch] > 0.01)
+
+        # 带 augment=True 跑完整 train_bc 不产生 NaN
+        groups = np.array([1002] * 80 + [1001] * 20, dtype=np.int64)
+        data = {
+            "vec": vecs,
+            "pov": np.zeros((len(labels), 64, 64, 3), dtype=np.uint8),
+            "mask": masks,
+            "labels": labels,
+            "groups": groups,
+        }
+        _model, history = train_bc(data, arch="mlp", epochs=2, device="cpu", log_fn=lambda *_: None, augment=True)
+        self.assertTrue(np.isfinite(history[-1]["loss"]))
+
     @solution
     def test_bc_then_ppo_smoke(self):
         from mc_rl.imitation import collect, train_bc
