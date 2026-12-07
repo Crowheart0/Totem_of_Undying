@@ -30,12 +30,14 @@ def target_angles(dx, dy, dz):
 
 
 class Expert:
-    def __init__(self, seed=0, eat_below=15, shelter_tick=10800, hunt_until=9000, safe_shelter_tick=2400):
+    def __init__(self, seed=0, eat_below=15, shelter_tick=10800, hunt_until=9000, safe_shelter_tick=2400,
+                 chop_reach=REACH):
         self.rng = np.random.default_rng(seed)
         self.safe_shelter_tick = safe_shelter_tick
         self.eat_below = eat_below
         self.shelter_tick = shelter_tick
         self.hunt_until = hunt_until
+        self.chop_reach = float(chop_reach)
 
     def reset(self, task):
         self.task = task
@@ -250,7 +252,8 @@ class Expert:
             if pickup:
                 return pickup
         ray = (priv or {}).get("ray")
-        if ray and ray["hit"] == "block" and ray["type"] in kinds and ray["distance"] <= REACH:
+        chop_limit = self.chop_reach if kinds == ("log",) else REACH
+        if ray and ray["hit"] == "block" and ray["type"] in kinds and ray["distance"] <= chop_limit:
             self.chops += 1
             if self.chops > 10 and self.target is not None:
                 self.blacklist.add(self.target)
@@ -372,10 +375,7 @@ class Expert:
         need_planks = 4 + (5 if want_tools else 0) + (2 if state["stick"] < (3 if want_tools else 1) else 0)
         if state["log"] >= 1 and state["planks"] < need_planks:
             return "craft_planks"
-        if state["crafting_table"] < 1 and not placed and state["planks"] >= 4 and \
-                (not want_tools or state["planks"] >= 6 or state["log"] < 1):
-            if state["stick"] < 1 and state["planks"] >= 6:
-                return "craft_stick"
+        if state["crafting_table"] < 1 and not placed and state["planks"] >= 4:
             return "craft_table"
         if state["stick"] < (3 if want_tools else 1) and state["planks"] >= 2:
             return "craft_stick"

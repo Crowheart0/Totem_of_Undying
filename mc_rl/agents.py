@@ -89,7 +89,7 @@ class MacroAgent:
         state = snapshot(observation, self.mem)
         if self.pending is not None and self.prev_state is not None:
             macro = self.pending
-            self.mem.observe(state)
+            self.mem.observe(state, macro=macro)
             state = snapshot(observation, self.mem)
         name = self.choose(observation, state)
         self.macros.append(name)

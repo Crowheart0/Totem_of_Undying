@@ -29,6 +29,17 @@ SKILL_MACROS = (
     "equip_meat", "eat", "dig_down", "seal_above", "place_torch",
 )
 SKILL_MACRO_IDS = frozenset(MACRO_INDEX[name] for name in SKILL_MACROS)
+# 视觉瞄准/动作类技能（与高频移动直接竞争，容易被掩码合成类高召回掩盖）
+VISUAL_SKILL_MACROS = (
+    "chop", "attack", "turn_left", "turn_right", "look_up", "look_down", "dig_down", "seal_above",
+)
+VISUAL_SKILL_IDS = frozenset(MACRO_INDEX[name] for name in VISUAL_SKILL_MACROS)
+CRAFT_SKILL_MACROS = (
+    "craft_planks", "craft_stick", "craft_table", "place_table",
+    "craft_pickaxe", "craft_sword", "equip_sword", "equip_pickaxe",
+    "equip_meat", "eat", "place_torch",
+)
+CRAFT_SKILL_IDS = frozenset(MACRO_INDEX[name] for name in CRAFT_SKILL_MACROS)
 
 
 def _augment_pov(pov):
@@ -41,11 +52,13 @@ def _augment_pov(pov):
 
 def collect(vec, policy, steps, tasks, seeds, beta=1.0, device="cpu", seed=0, out_path=None,
             run_dir=None, log_fn=print, record_first=True, task_weights=None, save_every=600,
-            per_env_tasks=None, only_success=False):
+            per_env_tasks=None, only_success=False, filter_student_trb=False):
     """每个环境跑 steps 个决策步（异步：谁先回来先给谁发动作），返回数据字典和逐局汇总。
 
     以概率 beta 执行专家动作，否则执行学生动作；标签永远是专家动作。每 save_every 步落盘一次。
     only_success=True 时只保留成功结束的完整局轨迹，过滤中途死亡或失败的示范。
+    filter_student_trb=True 时在学生主导步（DAgger 纠偏）中丢弃老师视野外扫描输出的 turn_right_big，
+    防止分布外打转标签污染数据集。
     """
     rng = np.random.default_rng(seed)
     from survive_day.constants import EVAL_SEEDS
@@ -85,13 +98,16 @@ def collect(vec, policy, steps, tasks, seeds, beta=1.0, device="cpu", seed=0, ou
         else:
             student = lab
         actions = np.where(use_expert & (lab >= 0), lab, student)
+        trb_id = MACRO_INDEX["turn_right_big"]
         for j, i in enumerate(indices):
-            sink = ep_buf[i] if only_success else data
-            sink["vec"].append(batch["vec"][j])
-            sink["pov"].append(batch["pov"][j])
-            sink["mask"].append(batch["mask"][j])
-            sink["labels"].append(lab[j])
-            sink["groups"].append(current_seeds[i])
+            drop_trb = filter_student_trb and (not bool(use_expert[j])) and int(lab[j]) == trb_id
+            if not drop_trb:
+                sink = ep_buf[i] if only_success else data
+                sink["vec"].append(batch["vec"][j])
+                sink["pov"].append(batch["pov"][j])
+                sink["mask"].append(batch["mask"][j])
+                sink["labels"].append(lab[j])
+                sink["groups"].append(current_seeds[i])
             next_seeds[i] = int(rng.choice(seeds))
             next_task = per_env_tasks[i] if per_env_tasks is not None else curriculum.sample()
             vec.step_one(i, actions[j], next_task, next_seeds[i],
@@ -168,15 +184,35 @@ def load_demos(paths, drop_tasks=(), drop_from=()):
                 parts["groups"].append(data["groups"][keep])
             else:
                 grouped = False
-    # 旧版本的示范向量更短、动作更少：在末尾补 0 / False（新增特征和动作都追加在末尾）
+    # 旧版本的示范向量更短、动作更少：在末尾补 0 / False（新增特征和动作都追加在末尾）；
+    # 若缺失末尾 2 维显式阈值标志（low_air, shelter_time），则由 air / sun / ticks 自动无损补算。
     from mc_rl.features import vector_size
     from mc_rl.macros import NUM_MACROS
+    from survive_day.constants import MAX_EPISODE_STEPS
 
-    width = {"vec": max([vector_size()] + [a.shape[1] for a in parts["vec"]]),
+    vec_target = vector_size()
+    width = {"vec": max([vec_target] + [a.shape[1] for a in parts["vec"]]),
              "mask": max([NUM_MACROS] + [a.shape[1] for a in parts["mask"]])}
-    for key, fill in (("vec", 0.0), ("mask", False)):
-        parts[key] = [np.concatenate([a, np.full((a.shape[0], width[key] - a.shape[1]), fill, dtype=a.dtype)], 1)
-                      if a.shape[1] < width[key] else a for a in parts[key]]
+    upgraded_vecs = []
+    for a in parts["vec"]:
+        orig_w = a.shape[1]
+        if orig_w < width["vec"]:
+            pad = np.zeros((a.shape[0], width["vec"] - orig_w), dtype=a.dtype)
+            out = np.concatenate([a, pad], axis=1)
+            low_air_col, shelter_col = vec_target - 2, vec_target - 1
+            if orig_w <= low_air_col and orig_w > 3:
+                air = out[:, 3].astype(np.float64) * 300.0
+                out[:, low_air_col] = (air < 292.0 - 1e-2).astype(a.dtype)
+            if orig_w <= shelter_col and orig_w > 11:
+                ticks = out[:, 11].astype(np.float64) * float(MAX_EPISODE_STEPS)
+                sun = out[:, 4].astype(np.float64)
+                out[:, shelter_col] = ((ticks >= 10800.0 - 1e-2) | (sun < 0.5)).astype(a.dtype)
+            upgraded_vecs.append(out)
+        else:
+            upgraded_vecs.append(a)
+    parts["vec"] = upgraded_vecs
+    parts["mask"] = [np.concatenate([a, np.full((a.shape[0], width["mask"] - a.shape[1]), False, dtype=a.dtype)], 1)
+                     if a.shape[1] < width["mask"] else a for a in parts["mask"]]
     if not grouped:
         parts.pop("groups", None)
     shapes = {a.shape[1:] for a in parts["pov"]}
@@ -187,13 +223,15 @@ def load_demos(paths, drop_tasks=(), drop_from=()):
 
 def train_bc(data, model=None, arch="cnn", epochs=20, batch_size=256, lr=3e-4, device="cuda",
              balance=0.5, log_fn=print, val_frac=0.05, seed=0, weight_decay=1e-4,
-             augment=True, sneak_cap=0.15):
+             augment=True, sneak_cap=0.15, stuck_dropout=0.0, trb_cap=None,
+             chop_boost=1.0, focus_vis_select=False, align_survive_onehot=0.0):
     """带类别重加权的交叉熵。balance=0 不加权，1 完全按类别频率倒数加权。
 
-    训练侧加入 AdamW 权重衰减、余弦退火、轻度亮度/对比度增强和冗余 sneak 降采样，
+    训练侧加入 AdamW 权重衰减、余弦退火、轻度亮度/对比度增强和冗余 sneak / turn_right_big 降采样，
     并按总体准确率与关键技能宏平均召回率共同选模，避免选中关键技能召回为 0 的轮次。
     """
-    from mc_rl.features import vector_size
+    from mc_rl.features import EXTRA_NAMES, core_vector_size, task_of_vectors, vector_size
+    from mc_rl.tasks import EXTENSION_TASKS, TASK_INDEX
 
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
@@ -230,21 +268,30 @@ def train_bc(data, model=None, arch="cnn", epochs=20, batch_size=256, lr=3e-4, d
             raise ValueError(f"Need train and held-out seeds: use seeds with both seed % {period} == 1 and != 1")
         train_idx, val_idx = np.flatnonzero(~is_val), np.flatnonzero(is_val)
         split = "world_seed"
-    # 仅在训练集上限制封顶后大量重复的 sneak 占比，避免黑屏蹲坑淹没白天技能；验证集保持原样。
-    if sneak_cap is not None and 0.0 < sneak_cap < 1.0:
-        is_sneak = data["labels"][train_idx] == MACRO_INDEX["sneak"]
-        other_idx = train_idx[~is_sneak]
-        sneak_idx = train_idx[is_sneak]
-        if len(other_idx) >= 16:
-            max_sneak = max(1, int(round(len(other_idx) * sneak_cap / (1.0 - sneak_cap))))
-            if len(sneak_idx) > max_sneak:
-                sneak_idx = rng.choice(sneak_idx, size=max_sneak, replace=False)
-                train_idx = np.concatenate([other_idx, sneak_idx])
+    # 仅在训练集上限制封顶后大量重复的 sneak 与扫描 turn_right_big 占比；验证集保持原样。
+    for macro_name, cap in (("sneak", sneak_cap), ("turn_right_big", trb_cap)):
+        if cap is not None and 0.0 < cap < 1.0:
+            is_target = data["labels"][train_idx] == MACRO_INDEX[macro_name]
+            other_idx = train_idx[~is_target]
+            target_idx = train_idx[is_target]
+            if len(other_idx) >= 16:
+                max_keep = max(1, int(round(len(other_idx) * cap / (1.0 - cap))))
+                if len(target_idx) > max_keep:
+                    target_idx = rng.choice(target_idx, size=max_keep, replace=False)
+                    train_idx = np.concatenate([other_idx, target_idx])
     counts = np.bincount(data["labels"][train_idx], minlength=NUM_MACROS).astype(np.float64)
     freq = counts / max(counts.sum(), 1)
     weights = np.where(counts > 0, (1.0 / np.maximum(freq, 1e-6)) ** balance, 0.0)
+    if chop_boost != 1.0 and counts[MACRO_INDEX["chop"]] > 0:
+        weights[MACRO_INDEX["chop"]] *= float(chop_boost)
     weights = weights / max((weights * freq).sum(), 1e-8)
     class_w = torch.as_tensor(weights, dtype=torch.float32, device=device)
+    align_ids = frozenset(TASK_INDEX[t] for t in ("wood", "craft", "tools"))
+    survive_id = TASK_INDEX["survive_day"]
+    n_core, n_ext = len(TASKS), len(EXTENSION_TASKS)
+    core_w = core_vector_size()
+    ext_start = core_w + len(EXTRA_NAMES)
+    train_tasks = task_of_vectors(data["vec"]) if align_survive_onehot > 0.0 else None
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(epochs, 1), eta_min=lr * 0.1)
     history = []
@@ -256,8 +303,24 @@ def train_bc(data, model=None, arch="cnn", epochs=20, batch_size=256, lr=3e-4, d
         for start in range(0, len(train_idx), batch_size):
             mb = train_idx[start:start + batch_size]
             obs = to_tensors({k: data[k][mb] for k in ("vec", "pov", "mask")}, device)
-            if augment and model.arch == "cnn":
+            if augment and model.pov is not None:
                 obs["pov"] = _augment_pov(obs["pov"])
+            if align_survive_onehot > 0.0 and train_tasks is not None:
+                mb_tasks = train_tasks[mb]
+                eligible = np.isin(mb_tasks, list(align_ids))
+                if eligible.any():
+                    remap = eligible & (rng.random(len(mb)) < align_survive_onehot)
+                    if remap.any():
+                        obs["vec"] = obs["vec"].clone()
+                        r_idx = torch.as_tensor(np.flatnonzero(remap), device=device)
+                        obs["vec"][r_idx, core_w - n_core:core_w] = 0.0
+                        if obs["vec"].shape[-1] >= ext_start + n_ext and n_ext:
+                            obs["vec"][r_idx, ext_start:ext_start + n_ext] = 0.0
+                        obs["vec"][r_idx, core_w - n_core + survive_id] = 1.0
+            if stuck_dropout > 0.0 and obs["vec"].shape[-1] > 15:
+                drop = torch.rand(obs["vec"].shape[0], device=device) < stuck_dropout
+                obs["vec"] = obs["vec"].clone()
+                obs["vec"][drop, 15] = 0.0
             labels = torch.as_tensor(data["labels"][mb], device=device)
             losses.append(bc_step(model, optimizer, obs, labels, class_w))
         scheduler.step()
@@ -265,9 +328,13 @@ def train_bc(data, model=None, arch="cnn", epochs=20, batch_size=256, lr=3e-4, d
         history.append({"epoch": epoch + 1, "loss": float(np.mean(losses)), "split": split,
                         "train_samples": len(train_idx), "val_samples": len(val_idx), **acc})
         log_fn(f"  BC epoch {epoch + 1:3d} loss {np.mean(losses):.3f} val_loss {acc['val_loss']:.3f} "
-               f"val_acc {acc['val_acc']:.3f} skill_acc {acc['val_skill_acc']:.3f} rare_acc {acc['val_rare_acc']:.3f}")
+               f"val_acc {acc['val_acc']:.3f} skill_acc {acc['val_skill_acc']:.3f} "
+               f"vis_acc {acc['val_vis_skill_acc']:.3f} rare_acc {acc['val_rare_acc']:.3f}")
         # 总体准确率与关键技能宏平均召回率共同选模，并列时取更低的验证交叉熵
-        score = 0.4 * acc["val_acc"] + 0.6 * acc["val_skill_acc"]
+        if focus_vis_select:
+            score = 0.35 * acc["val_acc"] + 0.35 * acc["val_skill_acc"] + 0.30 * acc["val_vis_skill_acc"]
+        else:
+            score = 0.4 * acc["val_acc"] + 0.6 * acc["val_skill_acc"]
         key = (round(score, 6), -acc["val_loss"])
         if key > best_key:
             best_key = key
@@ -311,19 +378,29 @@ def evaluate_bc(model, data, idx, device, batch_size=1024):
     rare = counts[labels] < 0.02 * len(data["labels"])
     per_class = {}
     skill_recalls = []
+    vis_skill_recalls = []
+    craft_skill_recalls = []
     for cls in np.unique(labels):
         sel = labels == cls
         recall = float((pred[sel] == cls).mean())
         per_class[MACROS[cls]] = recall
         if int(cls) in SKILL_MACRO_IDS:
             skill_recalls.append(recall)
+        if int(cls) in VISUAL_SKILL_IDS:
+            vis_skill_recalls.append(recall)
+        if int(cls) in CRAFT_SKILL_IDS:
+            craft_skill_recalls.append(recall)
     macro_acc = float(np.mean(list(per_class.values()))) if per_class else 0.0
     skill_acc = float(np.mean(skill_recalls)) if skill_recalls else macro_acc
+    vis_skill_acc = float(np.mean(vis_skill_recalls)) if vis_skill_recalls else skill_acc
+    craft_skill_acc = float(np.mean(craft_skill_recalls)) if craft_skill_recalls else skill_acc
     return {
         "val_acc": float((pred == labels).mean()) if len(labels) else 0.0,
         "val_rare_acc": float((pred[rare] == labels[rare]).mean()) if rare.any() else 1.0,
         "val_macro_acc": macro_acc,
         "val_skill_acc": skill_acc,
+        "val_vis_skill_acc": vis_skill_acc,
+        "val_craft_skill_acc": craft_skill_acc,
         "val_loss": float(loss_sum / max(len(labels), 1)),
         "per_class": per_class,
     }
@@ -331,7 +408,8 @@ def evaluate_bc(model, data, idx, device, batch_size=1024):
 
 def run_dagger(vec, model, rounds, steps, tasks, seeds, run_dir, device="cuda", epochs=10,
                beta0=1.0, beta_decay=0.5, demo_paths=(), log_fn=print, task_weights=None, lr=3e-4,
-               balance=0.4):
+               balance=0.4, stuck_dropout=0.0, trb_cap=None, chop_boost=1.0,
+               filter_student_trb=False, focus_vis_select=False, align_survive_onehot=0.0):
     """第 0 轮按 beta0 执行专家混合采样，之后 beta 每轮乘 beta_decay。数据集累积。"""
     os.makedirs(run_dir, exist_ok=True)
     paths = list(demo_paths)
@@ -342,11 +420,14 @@ def run_dagger(vec, model, rounds, steps, tasks, seeds, run_dir, device="cuda", 
         log_fn(f"DAgger 第 {k} 轮：beta={beta:.2f}，每环境 {steps} 步")
         _, episodes = collect(vec, model, steps, tasks, seeds, beta=beta,
                               device=device, seed=k, out_path=path, run_dir=run_dir, log_fn=log_fn,
-                              task_weights=task_weights)
+                              task_weights=task_weights, filter_student_trb=filter_student_trb)
         paths.append(path)
         data = load_demos(paths)
         model, bc_hist = train_bc(data, model=model, epochs=epochs, device=device, log_fn=log_fn,
-                                  lr=lr, balance=balance)
+                                  lr=lr, balance=balance, stuck_dropout=stuck_dropout,
+                                  trb_cap=trb_cap, chop_boost=chop_boost,
+                                  focus_vis_select=focus_vis_select,
+                                  align_survive_onehot=align_survive_onehot)
         summary = summarize_episodes(episodes)
         history.append({"round": k, "beta": beta, "samples": int(len(data["labels"])), "episodes": summary,
                         "bc": next((h for h in reversed(bc_hist) if h.get("best")), bc_hist[-1])})

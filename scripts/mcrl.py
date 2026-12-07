@@ -48,6 +48,8 @@ def _vec(args, expert=True):
         "pov_size": int(getattr(args, "pov_size", 64) or 64),
         "env_vars": {k: os.environ[k] for k in ("JAVA_HOME", "PATH", "MINERL_GRADLE_USER_HOME", "TMPDIR") if k in os.environ},
     }
+    if getattr(args, "chop_reach", None) is not None:
+        spec["expert_kwargs"] = {"chop_reach": float(args.chop_reach)}
     return SubprocVecEnv(args.num_envs, spec)
 
 
@@ -132,7 +134,10 @@ def cmd_bc(args):
         if init.pov_size != data["pov"].shape[1]:
             raise ValueError("BC initialization checkpoint and demonstrations use different resolutions")
     model, history = train_bc(data, model=init, arch=args.arch, epochs=args.epochs, device=_device(args), log_fn=log,
-                              balance=args.balance, lr=args.lr, seed=args.seed)
+                              balance=args.balance, lr=args.lr, seed=args.seed,
+                              stuck_dropout=args.stuck_dropout, trb_cap=args.trb_cap,
+                              chop_boost=args.chop_boost, focus_vis_select=args.focus_vis_select,
+                              align_survive_onehot=args.align_survive_onehot)
     best = next((h for h in reversed(history) if h.get("best")), history[-1])
     from mc_rl.models import save_checkpoint
     save_checkpoint(os.path.join(args.run, "bc.pt"), model,
@@ -165,7 +170,10 @@ def cmd_dagger(args):
         run_dagger(vec, model, args.rounds, args.steps, args.tasks.split(","), parse_seeds(args.train_seeds),
                    args.run, device=device, epochs=args.epochs, beta0=args.beta0, beta_decay=args.beta_decay,
                    demo_paths=args.demos or (), log_fn=log, lr=args.lr,
-                   task_weights=json.loads(args.task_weights) if args.task_weights else None)
+                   task_weights=json.loads(args.task_weights) if args.task_weights else None,
+                   stuck_dropout=args.stuck_dropout, trb_cap=args.trb_cap, chop_boost=args.chop_boost,
+                   filter_student_trb=args.filter_student_trb, focus_vis_select=args.focus_vis_select,
+                   align_survive_onehot=args.align_survive_onehot)
     finally:
         vec.close()
     render_all_replays(args.run)
@@ -277,6 +285,7 @@ def main(argv=None):
     p.add_argument("--steps", type=int, default=500, help="每个环境的决策步")
     p.add_argument("--task-weights", help="任务采样权重 JSON")
     p.add_argument("--fixed-tasks", help="固定每个 worker 的任务（逗号分隔）；重置后仍保持该任务")
+    p.add_argument("--chop-reach", type=float, default=None, help="老师砍原木的近身距离上限（如 2.4）")
     p.set_defaults(fn=cmd_demo)
 
     p = sub.add_parser("bc")
@@ -287,6 +296,12 @@ def main(argv=None):
     p.add_argument("--epochs", type=int, default=20)
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--balance", type=float, default=0.5)
+    p.add_argument("--stuck-dropout", type=float, default=0.0)
+    p.add_argument("--trb-cap", type=float, default=None, help="训练集 turn_right_big 占比上限")
+    p.add_argument("--chop-boost", type=float, default=1.0, help="chop 类别额外权重倍数")
+    p.add_argument("--focus-vis-select", action="store_true", help="选模纳入视觉瞄准技能召回")
+    p.add_argument("--align-survive-onehot", type=float, default=0.0,
+                   help="训练时将符合条件的子任务样本按该概率映射为 survive_day one-hot")
     p.add_argument("--init", help="从已有检查点继续训练")
     p.add_argument("--drop-from", nargs="*", help="这些示范文件里去掉 --drop-tasks 的样本（也会被加载）")
     p.add_argument("--drop-tasks", help="逗号分隔的任务名")
@@ -305,6 +320,13 @@ def main(argv=None):
     p.add_argument("--beta0", type=float, default=1.0)
     p.add_argument("--beta-decay", type=float, default=0.5)
     p.add_argument("--task-weights", help="任务采样权重 JSON")
+    p.add_argument("--chop-reach", type=float, default=None)
+    p.add_argument("--stuck-dropout", type=float, default=0.0)
+    p.add_argument("--trb-cap", type=float, default=None)
+    p.add_argument("--chop-boost", type=float, default=1.0)
+    p.add_argument("--filter-student-trb", action="store_true", help="丢弃学生步中老师输出的 turn_right_big")
+    p.add_argument("--focus-vis-select", action="store_true")
+    p.add_argument("--align-survive-onehot", type=float, default=0.0)
     p.set_defaults(fn=cmd_dagger)
 
     p = sub.add_parser("ppo")
@@ -317,7 +339,7 @@ def main(argv=None):
     for key in ("gamma", "lam", "clip", "lr", "ent_coef", "vf_coef", "bc_coef", "bc_decay", "bc_min",
                 "curriculum_floor"):
         p.add_argument("--" + key.replace("_", "-"), type=float, default=DEFAULTS[key])
-    p.add_argument("--arch", default=DEFAULTS["arch"], choices=("cnn", "mlp"))
+    p.add_argument("--arch", default=DEFAULTS["arch"], choices=("cnn", "cnn_v2", "mlp"))
     p.add_argument("--staged", type=int, default=1, help="1=按阶段解锁的课程，0=所有任务一起自适应采样")
     p.add_argument("--start-stage", type=int, default=0)
     p.add_argument("--total-steps", type=int, default=DEFAULTS["total_steps"], help="策略决策步上限")

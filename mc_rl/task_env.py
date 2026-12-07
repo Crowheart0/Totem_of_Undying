@@ -135,7 +135,7 @@ class TaskEnv:
             self.mem.place_furnace(prev)
         if macro == "seal_above" and placed.intersection(("dirt", "cobblestone")):
             self.mem.sealed += 1
-        self.mem.observe(current)
+        self.mem.observe(current, macro=macro)
         self.state = snapshot(raw, self.mem)
         self.priv = extract(raw)
         self.history.append(self.state)

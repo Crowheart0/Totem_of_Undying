@@ -65,6 +65,18 @@ def hand_type(observation):
     return hand if hand in HAND_ITEMS else ("air" if hand in ("none", "") else "other")
 
 
+# 主动原地执行的技能宏动作：执行期间水平位移为 0 属正常行为，不应计入卡滞 stuck。
+STATIONARY_MACROS = frozenset({
+    "noop", "chop", "attack", "use", "sneak",
+    "look_up", "look_down", "look_level",
+    "craft_planks", "craft_stick", "craft_table", "craft_torch", "craft_furnace",
+    "place_table", "place_torch", "place_furnace",
+    "craft_pickaxe", "craft_sword", "smelt_meat",
+    "equip_sword", "equip_pickaxe", "equip_meat", "eat",
+    "dig_down", "seal_above",
+})
+
+
 class EpisodeMemory:
     """一局里由智能体自己记下的量：出生点、步数、工作台位置、封顶次数、伤害历史。
 
@@ -87,9 +99,8 @@ class EpisodeMemory:
         self.stuck = 0
         self.dig_anchor = None
         self.meals = 0
-        self.last_macro = "noop"
 
-    def observe(self, state):
+    def observe(self, state, macro=None):
         pos = (state["x"], state["y"], state["z"])
         if self.spawn is None:
             self.spawn = pos
@@ -98,7 +109,10 @@ class EpisodeMemory:
         self.last_life = state["life"]
         if self.last_pos is not None:
             moved = math.hypot(pos[0] - self.last_pos[0], pos[2] - self.last_pos[2])
-            self.stuck = self.stuck + 1 if moved < 0.15 else 0
+            if macro in STATIONARY_MACROS:
+                self.stuck = 0
+            else:
+                self.stuck = self.stuck + 1 if moved < 0.15 else 0
         self.last_pos = pos
 
     @staticmethod
@@ -240,11 +254,11 @@ def core_vector_size():
 def vector_size(num_tasks=None):
     """完整向量长度（num_tasks 参数只为兼容旧调用，忽略）。
 
-    布局：核心 | 扩展特征 | 扩展任务 one-hot | 追加的肉类维度（v1.1.0）。
+    布局：核心 | 扩展特征 | 扩展任务 one-hot | 追加的肉类维度（v1.1.0）| 显式阈值标志（low_air, shelter_time）。
     新增维度放在最后，老模型只读前 vec_dim 维，天然兼容。
     """
     return (core_vector_size() + len(EXTRA_NAMES) + _task_counts()[1] +
-            len(APPENDED_MEAT_ITEMS))
+            len(APPENDED_MEAT_ITEMS) + 2)
 
 
 def task_of_vectors(vec):
@@ -293,6 +307,11 @@ def vectorize(state, task_index, num_tasks=None):
     values += ext
     # v1.1.0 追加：羊/鸡肉计数。放最后，老 checkpoint 的列语义不变。
     values += [math.log1p(max(state[item], 0.0)) / 3.0 for item in APPENDED_MEAT_ITEMS]
+    # exp 追加：显式低空气与入夜避难阈值（不加 last_macro，避免 BC 因果混淆自锁）
+    values += [
+        1.0 if state.get("air", 300.0) < 292.0 else 0.0,
+        1.0 if (ticks >= 10800.0 or state.get("sun", 1.0) < 0.5) else 0.0,
+    ]
     return np.asarray(values, dtype=np.float32)
 
 

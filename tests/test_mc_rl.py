@@ -102,6 +102,31 @@ class ScoreTableTest(unittest.TestCase):
             data = load_demos([path], drop_tasks=("hunt", "eat"), drop_from=[path])
         self.assertEqual(list(data["labels"]), [2, 3, 4])
 
+    def test_load_demos_backfills_threshold_flags_from_67dim_vectors(self):
+        from mc_rl.features import vector_size, vectorize
+        from mc_rl.imitation import load_demos
+        from mc_rl.macros import NUM_MACROS
+        from mc_rl.tasks import TASK_INDEX
+
+        mem = EpisodeMemory()
+        base = snapshot(MockSurviveEnv(seed=1).reset(), mem)
+        cases = [
+            dict(base, air=300.0, sun=1.0, ticks=0.0),
+            dict(base, air=292.0, sun=1.0, ticks=10799.0),
+            dict(base, air=291.0, sun=1.0, ticks=10800.0),
+            dict(base, air=300.0, sun=0.4, ticks=5000.0),
+        ]
+        full = np.stack([vectorize(s, TASK_INDEX["survive_day"]) for s in cases])
+        legacy67 = full[:, :-2]
+        self.assertEqual(legacy67.shape[1], vector_size() - 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "legacy67.npz")
+            np.savez(path, vec=legacy67, pov=np.zeros((len(cases), 64, 64, 3), np.uint8),
+                     mask=np.ones((len(cases), NUM_MACROS), bool), labels=np.zeros(len(cases), np.int64))
+            loaded = load_demos([path])
+        self.assertEqual(loaded["vec"].shape, full.shape)
+        np.testing.assert_allclose(loaded["vec"], full, atol=1e-6)
+
     def test_old_checkpoint_upgrade_keeps_policy(self):
         try:
             import torch
@@ -395,6 +420,45 @@ class TaskEnvTest(unittest.TestCase):
         self.assertEqual(expert._go({"stuck": 3, "pitch": 0.0}), "forward_jump")
         self.assertEqual(expert._go({"stuck": 4, "pitch": 0.0}), "turn_right_big")
 
+    def test_stationary_macros_do_not_accumulate_stuck(self):
+        mem = EpisodeMemory()
+        base = {"x": 0.0, "y": 64.0, "z": 0.0, "life": 20.0}
+        mem.observe(base)
+        mem.observe(base, macro="forward")
+        mem.observe(base, macro="forward")
+        self.assertEqual(mem.stuck, 2)
+        # 贴树挥击/合成/挖井等主动静止技能不应累计或残留 stuck
+        mem.observe(base, macro="chop")
+        self.assertEqual(mem.stuck, 0)
+        mem.observe(base, macro="chop")
+        self.assertEqual(mem.stuck, 0)
+        # 原地转向或移动无位移仍按卡滞累计，有助于打破原地抖动
+        mem.observe(base, macro="turn_right")
+        self.assertEqual(mem.stuck, 1)
+
+    def test_expert_chop_reach_and_table_before_stick(self):
+        expert = Expert(seed=0, chop_reach=2.4)
+        expert.reset(get_task("wood"))
+        state = {
+            "x": 0.0, "y": 64.0, "z": 0.0, "yaw": 0.0, "pitch": 0.0,
+            "air": 300.0, "dy": 0.0, "sky": 1.0, "stuck": 0.0,
+            "log": 0.0, "cobblestone": 0.0, "coal": 0.0,
+            "planks": 4.0, "stick": 0.0, "crafting_table": 0.0,
+            "wooden_pickaxe": 0.0, "wooden_sword": 0.0, "table_near": 0.0,
+        }
+        priv = {
+            "logs": [(0.0, 1.0, 3.0)],
+            "entities": [],
+            "ray": {"hit": "block", "type": "log", "distance": 3.0},
+        }
+        # 距离 3.0 > chop_reach 2.4 时先走近再砍，避免 64×64 下远程挥击断档
+        self.assertEqual(expert.chop_toward(state, priv), "forward")
+        priv["ray"]["distance"] = 2.0
+        self.assertEqual(expert.chop_toward(state, priv), "chop")
+        # 有 4 或 6 块木板且未合成工作台时，优先合成工作台而非先把木板全烧成木棍
+        self.assertEqual(expert.craft_chain(state, want_tools=True), "craft_table")
+        self.assertEqual(expert.craft_chain(dict(state, planks=6.0), want_tools=True), "craft_table")
+
 
 class MyTaskTest(unittest.TestCase):
     def test_my_task_is_a_valid_score_table(self):
@@ -639,9 +703,36 @@ class LearningTest(unittest.TestCase):
         self.assertEqual(history[0]["val_samples"], n_val)
         # 训练集 40 条非 sneak + 约 7 条 sneak（<= 50），显著少于原始 240 条
         self.assertLessEqual(history[0]["train_samples"], 50)
-        for key in ("val_acc", "val_rare_acc", "val_macro_acc", "val_skill_acc", "val_loss"):
+        for key in ("val_acc", "val_rare_acc", "val_macro_acc", "val_skill_acc",
+                    "val_vis_skill_acc", "val_craft_skill_acc", "val_loss"):
             self.assertIn(key, history[-1])
             self.assertTrue(np.isfinite(history[-1][key]))
+
+    def test_train_bc_caps_trb_and_supports_vis_select_and_onehot_align(self):
+        from mc_rl.imitation import train_bc
+        from mc_rl.macros import NUM_MACROS
+
+        n_other, n_trb, n_val = 40, 200, 20
+        total = n_other + n_trb + n_val
+        vec = np.zeros((total, vector_size(len(TASKS))), dtype=np.float32)
+        pov = np.zeros((total, 64, 64, 3), dtype=np.uint8)
+        mask = np.ones((total, NUM_MACROS), dtype=bool)
+        labels = np.array(
+            [MACRO_INDEX["chop"]] * 20
+            + [MACRO_INDEX["forward"]] * 20
+            + [MACRO_INDEX["turn_right_big"]] * n_trb
+            + [MACRO_INDEX["chop"]] * 10
+            + [MACRO_INDEX["craft_table"]] * 10,
+            dtype=np.int64,
+        )
+        groups = np.array([1002] * (n_other + n_trb) + [1001] * n_val, dtype=np.int64)
+        data = {"vec": vec, "pov": pov, "mask": mask, "labels": labels, "groups": groups}
+        _model, history = train_bc(data, arch="mlp", epochs=2, device="cpu", log_fn=lambda *_: None,
+                                   sneak_cap=None, trb_cap=0.15, chop_boost=1.5,
+                                   focus_vis_select=True, align_survive_onehot=0.5, augment=False)
+        self.assertEqual(history[0]["val_samples"], n_val)
+        self.assertLessEqual(history[0]["train_samples"], 50)
+        self.assertTrue(np.isfinite(history[-1]["val_vis_skill_acc"]))
 
     @solution
     def test_bc_then_ppo_smoke(self):
