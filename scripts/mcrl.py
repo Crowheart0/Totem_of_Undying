@@ -109,7 +109,8 @@ def cmd_demo(args):
         _, episodes = collect(vec, None, args.steps, args.tasks.split(","), parse_seeds(args.train_seeds),
                               beta=1.0, seed=args.seed, out_path=os.path.join(args.run, f"demo_{args.seed}.npz"),
                               run_dir=args.run, log_fn=log, task_weights=weights, per_env_tasks=assigned,
-                              only_success=args.only_success, target_episodes=args.target_episodes)
+                              only_success=args.only_success, target_episodes=args.target_episodes,
+                              min_score=args.min_score)
     finally:
         vec.close()
     log(json.dumps(summarize_episodes(episodes), ensure_ascii=False, indent=1))
@@ -295,6 +296,7 @@ def main(argv=None):
     p.add_argument("--fixed-tasks", help="固定每个 worker 的任务（逗号分隔）；重置后仍保持该任务")
     p.add_argument("--chop-reach", type=float, default=None, help="老师砍原木的近身距离上限（如 2.4）")
     p.add_argument("--only-success", action="store_true", help="仅保留成功结束的完整局示范轨迹")
+    p.add_argument("--min-score", type=float, default=None, help="配合 --only-success 过滤低分成功局（如 90）")
     p.add_argument("--target-episodes", type=int, default=None, help="采满指定有效局数后提前收尾")
     p.set_defaults(fn=cmd_demo)
 

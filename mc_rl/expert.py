@@ -18,8 +18,8 @@ NIGHT_START = 13000
 WATER = 7
 LAVA = 8
 ANIMAL_AIM_HEIGHT = {"Cow": 0.8, "Pig": 0.45, "Sheep": 0.6, "Chicken": 0.3, "Rabbit": 0.25}
-HUNT_MAX_DIST = 14.0
-DROP_MAX_DIST = 8.0
+HUNT_MAX_DIST = 20.0
+DROP_MAX_DIST = 10.0
 
 
 def wrap(angle):
@@ -63,6 +63,8 @@ class Expert:
         self.turn_dir = 1
         self.hazard_turns = 0
         self.hazard_cooldown = 0
+        self.avoid_turns = 0
+        self.avoid_cooldown = 0
         self.swim_escape_steps = 0
         self.swim_progress_origin = None
         self.swim_stall_steps = 0
@@ -160,7 +162,7 @@ class Expert:
         return True, leaf_blocked
 
     def _wall_ahead(self, state, priv):
-        """紧邻身前（0.85 格）且在 64×64 视野正中明显可见的双层实心墙或头顶挡板。"""
+        """紧邻身前（0.85 格）且在 64×64 视野正中明显可见的双层地形石墙/土壁（不含树干与树叶）。"""
         from mc_rl.privileged import GRID_CELLS, grid_index
 
         grid = (priv or {}).get("grid")
@@ -171,29 +173,44 @@ class Expert:
         feet = int(grid[grid_index(gx, 0, gz)])
         head = int(grid[grid_index(gx, 1, gz)])
         above = int(grid[grid_index(gx, 2, gz)])
-        return head not in (1, 3) or (feet not in (1, 3) and above not in (1, 3))
+        solid = (0, 4, 5, 6, 9)
+        return head in solid or (feet in solid and above in solid)
 
-    def _hazard_ahead(self, state, priv):
-        """正前方贴近的水、岩浆，或紧挨脚下的 4 格深坑（收紧距离，减少平视不可见的无先兆大转）。"""
+    def _should_avoid_ahead(self, state, priv, sprint=False):
+        """统一避障与反原地打转冷却：避免在狭小沙洲/坑洞里连续无限 turn_right_big。"""
+        if self.avoid_turns >= 4:
+            self.avoid_cooldown = 8
+            self.avoid_turns = 0
+        if self.avoid_cooldown > 0:
+            self.avoid_cooldown -= 1
+            return False
+        blocked = self._hazard_ahead(state, priv, sprint=sprint) or self._wall_ahead(state, priv)
+        self.avoid_turns = self.avoid_turns + 1 if blocked else 0
+        return blocked
+
+    def _hazard_ahead(self, state, priv, sprint=False):
+        """正前方贴近的水、岩浆，或紧挨脚下的 4 格深坑；疾跑时扩大前瞻以防跳崖摔死。"""
         from mc_rl.privileged import GRID_CELLS, grid_index
 
         grid = (priv or {}).get("grid")
         if grid is None or len(grid) != GRID_CELLS:
             return False
-        if self.hazard_turns >= 6:
-            self.hazard_cooldown = 12
+        if self.hazard_turns >= 5:
+            self.hazard_cooldown = 10
             self.hazard_turns = 0
         if self.hazard_cooldown > 0:
             self.hazard_cooldown -= 1
             return False
         yaw = math.radians(state["yaw"])
         hazard = False
-        for dist in (0.9, 1.6):
+        dists = (0.9, 1.8, 2.8) if sprint else (0.9, 1.6)
+        drop_limit = 2.8 if sprint else 1.0
+        for dist in dists:
             gx, _, gz = self._grid_cell(state, -math.sin(yaw) * dist, 0.0, math.cos(yaw) * dist)
             column = [int(grid[grid_index(gx, gy, gz)]) for gy in (-3, -2, -1, 0)]
             if column[2] in (WATER, LAVA) or column[3] in (WATER, LAVA):
                 hazard = True
-            if dist <= 1.0 and all(code == 1 for code in column):
+            if dist <= drop_limit and all(code == 1 for code in column):
                 hazard = True
         self.hazard_turns = self.hazard_turns + 1 if hazard else 0
         return hazard
@@ -272,7 +289,7 @@ class Expert:
     def sprint_jump(self, state, priv):
         if self.in_danger(state):
             return self.go_home(state, self.mem)
-        if self._hazard_ahead(state, priv) or self._wall_ahead(state, priv):
+        if self._should_avoid_ahead(state, priv, sprint=True):
             return "turn_right_big"
         if abs(state["pitch"]) > 20:
             return "look_level"
@@ -291,7 +308,7 @@ class Expert:
         if abs(state["pitch"]) > 20:
             return "look_level"
         self.wander_steps += 1
-        if self._hazard_ahead(state, priv) or self._wall_ahead(state, priv):
+        if self._should_avoid_ahead(state, priv):
             return "turn_right_big"
         if self.wander_steps % 40 == 0:
             return "turn_right"
@@ -406,7 +423,7 @@ class Expert:
                 if ray and ray["hit"] == "block" and ray["type"] not in ("air", "water", "lava") and ray["distance"] <= 2.0:
                     return "chop"  # 树叶、泥土挡路：砍开
                 return "forward_jump"
-            if self._hazard_ahead(state, priv) or (horiz > 2.4 and self._wall_ahead(state, priv)):
+            if self._hazard_ahead(state, priv):
                 self.blacklist.add(key)
                 self.target = None
                 return "turn_right_big"
@@ -528,7 +545,7 @@ class Expert:
         if is_drop or distance > 3.2:
             if abs(state["pitch"]) > 30:
                 return "look_level"
-            if (self._hazard_ahead(state, priv) or self._wall_ahead(state, priv)) and horiz > 2.5:
+            if self._should_avoid_ahead(state, priv) and horiz > 2.5:
                 return "turn_right_big"
             return self._go(state, priv)
         look = self._pitch_towards(state, pitch, tolerance=9)
@@ -641,10 +658,14 @@ class Expert:
                 three_deep = True
             diggable = ground is None or ground in can_mine
             urgent = state.get("ticks", 0.0) >= 11800.0
+            # 狭小沙洲/河岸找不到远离水 2 格的干地时，在搜索超限或临近入夜后放宽为“脚下非水/岩浆即可开挖”
+            strict_wet = wet and (not urgent) and self.ground_search < 40
+            feet_wet = ground in (WATER, LAVA)
             want_better_spot = (
-                wet
-                or (not urgent and self.ground_search < 30 and not three_deep)
-                or (not urgent and self.ground_search < 55 and not diggable and seal_blocks < 2)
+                feet_wet
+                or strict_wet
+                or (not urgent and self.ground_search < 25 and not three_deep)
+                or (not urgent and self.ground_search < 50 and not diggable and seal_blocks < 2)
             )
             if want_better_spot:
                 self.ground_search += 1
@@ -836,12 +857,27 @@ class Expert:
                     return self.chop_toward(state, priv)
                 return self.craft_chain(state, want_tools=True, tracker=tracker, only_tool="pickaxe") \
                     or self.chop_toward(state, priv)
-            if state["torch"] >= 1:
+            torch_placed = tracker.events.get("torch_placed", 0)
+            # 若已放好火把但还没拿到圆石（地表挖煤跳过石层），顺手补挖 1 块石头完成 100 分里程碑并收尾
+            if torch_placed >= 1 and tracker.collected["cobblestone"] < 1:
+                if state["hand"] != "wooden_pickaxe":
+                    return "equip_pickaxe"
+                if self._reachable_blocks(state, priv, ("stone",)):
+                    return self.chop_toward(state, priv, kinds=("stone",))
+                depth = self.shaft_depth(state) or 0.0
+                if self.dig_stalls < 4 and depth < 6.0 and self._ground(priv) in (None, 4, 5, 6) \
+                        and not self._unsafe_excavation(priv):
+                    if self.shaft_anchor is None:
+                        self.shaft_anchor = (state["x"], state["y"], state["z"])
+                    self._update_dig_stalls(state)
+                    return "dig_down"
+                return self.wander(state, priv)
+            if state["torch"] >= 1 and torch_placed < 2:
                 self.torch_place_tries += 1
                 if self.torch_place_tries % 3 == 0:
                     return "back" if self.torch_place_tries % 6 == 3 else "turn_right_big"
                 return "place_torch"
-            if state["coal"] >= 1:
+            if state["coal"] >= 1 and state["torch"] < 1 and torch_placed < 2:
                 return self._craft_torch_step(state, priv, allow_chop=True)
             if state["hand"] != "wooden_pickaxe":
                 return "equip_pickaxe"

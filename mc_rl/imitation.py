@@ -109,7 +109,8 @@ def _augment_pov(pov):
 
 def collect(vec, policy, steps, tasks, seeds, beta=1.0, device="cpu", seed=0, out_path=None,
             run_dir=None, log_fn=print, record_first=True, task_weights=None, save_every=600,
-            per_env_tasks=None, only_success=False, filter_student_trb=False, target_episodes=None):
+            per_env_tasks=None, only_success=False, filter_student_trb=False, target_episodes=None,
+            min_score=None):
     """每个环境跑 steps 个决策步（异步：谁先回来先给谁发动作），返回数据字典和逐局汇总。
 
     以概率 beta 执行专家动作，否则执行学生动作；标签永远是专家动作。每 save_every 步落盘一次。
@@ -213,7 +214,11 @@ def collect(vec, policy, steps, tasks, seeds, beta=1.0, device="cpu", seed=0, ou
             if done:
                 current_seeds[i] = next_seeds.pop(i, current_seeds[i])
                 ep = info.get("episode")
-                if ep and ep.get("success") and not info.get("crash"):
+                passed = bool(
+                    ep and ep.get("success") and not info.get("crash")
+                    and (min_score is None or float(ep.get("score", 0.0)) >= float(min_score))
+                )
+                if passed:
                     success_episodes += 1
                     if only_success:
                         for key, values in ep_buf[i].items():

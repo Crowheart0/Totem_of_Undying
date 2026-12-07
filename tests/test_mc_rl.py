@@ -573,6 +573,39 @@ class TaskEnvTest(unittest.TestCase):
         }
         self.assertNotEqual(expert.hunt(state, priv_stone), "attack")
 
+    def test_expert_wall_avoid_cooldown_and_torch_cobble_completion(self):
+        from mc_rl.privileged import GRID_CELLS, grid_index
+
+        expert = Expert(seed=0)
+        expert.reset(get_task("explore"))
+        grid = np.ones(GRID_CELLS, dtype=np.int8)
+        for gx in range(-10, 11):
+            for gz in range(-10, 11):
+                grid[grid_index(gx, -1, gz)] = 4
+        # 四周都被石壁包围时，不得无限连发 turn_right_big（4 次后进入冷却允许前进/脱困）
+        for gx, gz in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+            grid[grid_index(gx, 0, gz)] = 5
+            grid[grid_index(gx, 1, gz)] = 5
+        state = {
+            "x": 0.5, "y": 64.0, "z": 0.5, "yaw": 0.0, "pitch": 0.0,
+            "air": 300.0, "dy": 0.0, "sky": 1.0, "stuck": 0.0,
+        }
+        priv = {"grid": grid, "logs": [], "entities": [], "ray": None}
+        actions = [expert.wander(state, priv) for _ in range(6)]
+        self.assertEqual(actions[:4], ["turn_right_big"] * 4)
+        self.assertNotEqual(actions[4], "turn_right_big")
+
+        # torch 任务放完火把但未拿到圆石时，应去挖石头补齐 100 分里程碑而不是反复 place_torch
+        env = TaskEnv(make_base_factory("mock"), expert=Expert())
+        try:
+            env.reset("torch")
+            env.tracker.events["torch_placed"] = 1
+            env.tracker.collected["cobblestone"] = 0.0
+            env.state.update(wooden_pickaxe=1.0, torch=3.0, hand="wooden_pickaxe", cobblestone=0.0)
+            self.assertNotEqual(MACROS[env.expert_action()], "place_torch")
+        finally:
+            env.close()
+
 
 class MyTaskTest(unittest.TestCase):
     def test_my_task_is_a_valid_score_table(self):
