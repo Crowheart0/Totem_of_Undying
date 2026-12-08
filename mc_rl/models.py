@@ -40,6 +40,44 @@ class PovEncoder(nn.Module):
         return self.net(x)
 
 
+class PovEncoderV2(nn.Module):
+    """细粒度视角编码器：stride=2 保留空间细节 + 中心准星 1/4 区域专享高分辨分支 + LayerNorm。
+
+    默认 dropout=0.0，避免 PPO/DAPG 处于 train 模式时 rollout 与 update 掩码不一致导致 approx_kl 假尖峰。
+    """
+
+    def __init__(self, out_dim=256, dropout=0.0):
+        super().__init__()
+        self.full = nn.Sequential(
+            _init(nn.Conv2d(3, 32, 3, stride=2, padding=1), 2 ** 0.5), nn.ReLU(),
+            _init(nn.Conv2d(32, 64, 3, stride=2, padding=1), 2 ** 0.5), nn.ReLU(),
+            _init(nn.Conv2d(64, 64, 3, stride=2, padding=1), 2 ** 0.5), nn.ReLU(),
+            nn.AdaptiveAvgPool2d(POV_POOL),
+            nn.Flatten(),
+        )
+        self.center = nn.Sequential(
+            _init(nn.Conv2d(3, 32, 3, stride=2, padding=1), 2 ** 0.5), nn.ReLU(),
+            _init(nn.Conv2d(32, 64, 3, stride=2, padding=1), 2 ** 0.5), nn.ReLU(),
+            nn.AdaptiveAvgPool2d((2, 2)),
+            nn.Flatten(),
+        )
+        in_dim = 64 * POV_POOL[0] * POV_POOL[1] + 64 * 4
+        self.proj = nn.Sequential(
+            _init(nn.Linear(in_dim, out_dim), 2 ** 0.5),
+            nn.LayerNorm(out_dim),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+        )
+
+    def forward(self, pov):
+        x = pov.permute(0, 3, 1, 2).float() / 255.0
+        _, _, h, w = x.shape
+        y0, y1 = (3 * h) // 8, max((5 * h) // 8, (3 * h) // 8 + 4)
+        x0, x1 = (3 * w) // 8, max((5 * w) // 8, (3 * w) // 8 + 4)
+        crop = x[:, :, y0:y1, x0:x1]
+        return self.proj(torch.cat([self.full(x), self.center(crop)], dim=-1))
+
+
 class ActorCritic(nn.Module):
     def __init__(self, vec_dim, num_actions, arch="cnn", hidden=256, vec_hidden=128, pov_size=64):
         super().__init__()
@@ -53,11 +91,23 @@ class ActorCritic(nn.Module):
         )
         if arch == "cnn":
             self.pov = PovEncoder(hidden)
+            self.vec_norm = nn.Identity()
             trunk_in = hidden + vec_hidden
             self.trunk = nn.Sequential(_init(nn.Linear(trunk_in, hidden), 2 ** 0.5), nn.ReLU())
             feat = hidden
+        elif arch == "cnn_v2":
+            self.pov = PovEncoderV2(hidden)
+            self.vec_norm = nn.LayerNorm(vec_hidden)
+            trunk_in = hidden + vec_hidden
+            self.trunk = nn.Sequential(
+                _init(nn.Linear(trunk_in, hidden), 2 ** 0.5),
+                nn.LayerNorm(hidden),
+                nn.ReLU(),
+            )
+            feat = hidden
         elif arch == "mlp":
             self.pov = None
+            self.vec_norm = nn.Identity()
             self.trunk = nn.Identity()
             feat = vec_hidden
         else:
@@ -67,7 +117,7 @@ class ActorCritic(nn.Module):
 
     def features(self, obs):
         # 向量特征向后兼容：新增特征接在末尾，旧模型只读前 vec_dim 维
-        h = self.vec(obs["vec"][..., :self.vec_dim])
+        h = self.vec_norm(self.vec(obs["vec"][..., :self.vec_dim]))
         if self.pov is not None:
             h = self.trunk(torch.cat([self.pov(obs["pov"]), h], dim=-1))
         return h

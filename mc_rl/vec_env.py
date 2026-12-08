@@ -37,7 +37,8 @@ def _worker(remote, index, spec):
         resolution=(pov_size, pov_size),
         **spec.get("mock_kwargs", {}),
     )
-    expert = Expert(seed=1000 + index) if spec.get("expert", True) else None
+    expert_kwargs = dict(spec.get("expert_kwargs") or {})
+    expert = Expert(seed=1000 + index, **expert_kwargs) if spec.get("expert", True) else None
     env = TaskEnv(factory, action_repeat=spec.get("action_repeat", 8),
                   record=False, expert=expert, record_every=spec.get("record_every", 2),
                   pov_size=pov_size)
