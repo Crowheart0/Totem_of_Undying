@@ -639,12 +639,23 @@ class Expert:
                 return "craft_sword"
         return None
 
-    def shaft_depth(self, state):
-        """当前所在竖井的深度：离自己开挖点水平 1.2 格以内才算在井里。"""
-        a = self.shaft_anchor
-        if a is None or math.hypot(state["x"] - a[0], state["z"] - a[2]) > 1.2:
-            return None
-        return a[1] - state["y"]
+    def shaft_depth(self, state, tracker=None, use_tracker=False):
+        """当前所在竖井的深度：兼容专家自挖点与学生在 DAPG/DAgger 中自挖点（tracker.dig_anchor），防止夜间标签失配。"""
+        best = None
+        anchors = []
+        if self.shaft_anchor is not None:
+            anchors.append((self.shaft_anchor, 1.2))
+        if use_tracker:
+            for src in (tracker, self.mem):
+                a = getattr(src, "dig_anchor", None) if src is not None else None
+                if a is not None:
+                    anchors.append((a, 1.5))
+        for a, tol in anchors:
+            if math.hypot(state["x"] - a[0], state["z"] - a[2]) <= tol:
+                d = a[1] - state["y"]
+                if best is None or d > best:
+                    best = d
+        return best
 
     def _ground(self, priv):
         """脚下方块的编码（特权网格），没有网格时返回 None。"""
@@ -667,11 +678,15 @@ class Expert:
 
     def shelter(self, state, tracker, priv=None):
         """在干燥且可挖的地面原地挖 3 格竖井并封顶，有火把时封顶后插火把照明。"""
-        depth = self.shaft_depth(state)
+        depth = self.shaft_depth(state, tracker=tracker, use_tracker=True)
+        already_sealed = state["sky"] < 0.5 and state["sealed"] >= 1
+        if depth is None and already_sealed:
+            t_depth = float(getattr(tracker, "shaft_depth", 0.0)) if tracker is not None else 0.0
+            depth = max(2.0, t_depth)
         seal_blocks = state["dirt"] + state["cobblestone"]
         ground = self._ground(priv)
         can_mine = (4, 5, 6) if state["wooden_pickaxe"] >= 1 else (4,)
-        completed = depth is not None and depth >= 2 and state["sky"] < 0.5 and state["sealed"] >= 1
+        completed = already_sealed and (depth is not None and depth >= 2)
 
         if state["meat"] >= 1 and (state["food"] <= 6 or (completed and state["food"] < self.eat_below)):
             return self.eat(state)

@@ -1794,6 +1794,42 @@ class LearningTest(unittest.TestCase):
         self.assertEqual(pa_tch.choose(obs, snapshot(obs, pa_tch.mem)), "sneak")
         self.assertEqual(pa_tch.choose(obs, snapshot(obs, pa_tch.mem)), "place_torch")
 
+    def test_expert_shelter_syncs_with_student_dug_shaft_in_dapg(self):
+        from mc_rl.expert import Expert
+        from mc_rl.tasks import TaskTracker, get_task
+
+        task = get_task("survive_day")
+        mem = EpisodeMemory()
+        mem.ticks = 13500
+        mem.sealed = 0
+        tracker = TaskTracker(task)
+        tracker.mem = mem
+        # 模拟学生在 DAPG 中自己下挖 3 格（专家从未亲自触发过 dig_down，self.shaft_anchor 仍为 None）
+        tracker.dig_anchor = (0.0, 64.0, 0.0)
+        tracker.shaft_depth = 3.0
+        exp = Expert(seed=0)
+        exp.reset(task)
+        self.assertIsNone(exp.shaft_anchor)
+
+        st_unsealed = {
+            "x": 0.0, "y": 61.0, "z": 0.0, "yaw": 0.0, "pitch": 0.0,
+            "air": 300.0, "life": 20.0, "food": 20.0, "sun": 0.0, "sky": 1.0,
+            "sealed": 0.0, "dirt": 3.0, "cobblestone": 0.0, "wooden_pickaxe": 0.0,
+            "meat": 0.0, "torch": 0.0, "torches_placed": 0.0, "torch_fails": 0.0,
+            "ticks": 13500.0, "dy": -3.0, "dist": 0.0, "hand": "none",
+        }
+        self.assertEqual(exp.act(st_unsealed, None, mem, tracker), "seal_above")
+
+        # 学生封顶后（sky=0, sealed=1），专家必须输出 sneak 而非误报 dig_down/wander
+        mem.sealed = 1
+        st_sealed = dict(st_unsealed, sky=0.0, sealed=1.0)
+        self.assertEqual(exp.act(st_sealed, None, mem, tracker), "sneak")
+
+        # 即使学生换点重挖偏离了首次 tracker.dig_anchor，只要已封顶挡住天空，专家也应保持 sneak
+        tracker.dig_anchor = (20.0, 64.0, 20.0)
+        self.assertEqual(exp.act(st_sealed, None, mem, tracker), "sneak")
+
+
 
 if __name__ == "__main__":
     unittest.main()
