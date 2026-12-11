@@ -142,6 +142,208 @@ def extract(observation):
                                  "grid_offset": tuple(offset)})
 
 
+# ---------------------------------------------------------------- 训练期辅助视觉标签
+
+AUX_CLASSES = ("log", "animal", "meat_drop")
+AUX_FIELDS = ("visible", "ray_hit", "rel_yaw", "rel_pitch")
+AUX_NUM_CLASSES = len(AUX_CLASSES)
+AUX_NUM_FIELDS = len(AUX_FIELDS)
+_AUX_AIM_HEIGHT = {"Cow": 0.8, "Pig": 0.45, "Sheep": 0.6, "Chicken": 0.3, "Rabbit": 0.25}
+_LARGE_ANIMALS = frozenset({"Cow", "Pig", "Sheep"})
+# 实体物理包络 (宽, 高)（米）及 64×64 视野下最低可分辨像素阈值（供专家过滤与辅助视觉标签共用）
+ENTITY_VISUAL_SIZE = {
+    "Cow": (0.9, 1.4),
+    "Pig": (0.9, 0.9),
+    "Sheep": (0.9, 1.3),
+    "Chicken": (0.4, 0.7),
+    "Rabbit": (0.4, 0.5),
+}
+DROP_VISUAL_SIZE = (0.30, 0.30)
+MIN_ANIMAL_PX = 3.5
+MIN_DROP_PX = 2.6
+
+
+def estimated_pixel_size(name, distance, pov_size=64, fov_deg=70.0):
+    """按针孔透视估算目标在 pov_size×pov_size 画面中的几何平均像素尺寸。"""
+    dist = max(float(distance), 0.25)
+    w, h = ENTITY_VISUAL_SIZE.get(name, DROP_VISUAL_SIZE if name in MEAT_DROPS else (0.7, 0.9))
+    span = math.sqrt(w * h)
+    denom = 2.0 * dist * math.tan(math.radians(float(fov_deg) * 0.5))
+    return float(pov_size) * span / max(denom, 1e-6)
+
+
+def _wrap_deg(angle):
+    return (angle + 180.0) % 360.0 - 180.0
+
+
+def _point_angles(dx, dy, dz, eye=1.62):
+    yaw = math.degrees(math.atan2(-dx, dz))
+    horiz = math.hypot(dx, dz)
+    pitch = math.degrees(math.atan2(eye - dy, max(horiz, 1e-3)))
+    return yaw, pitch, horiz
+
+
+def line_of_sight_clear(state, priv, point, eye=1.62):
+    """检查从眼睛到目标点之间是否没有实心方块遮挡（返回 (clear, leaf_blocked)）。"""
+    grid = (priv or {}).get("grid")
+    if grid is None or len(grid) != GRID_CELLS:
+        return True, False
+    dx, dy, dz = point
+    vx, vy, vz = dx, dy - eye, dz
+    dist = math.sqrt(vx * vx + vy * vy + vz * vz)
+    if dist <= 0.9:
+        return True, False
+    sx, sy, sz = state.get("x", 0.0) % 1.0, state.get("y", 0.0) % 1.0, state.get("z", 0.0) % 1.0
+    target_cell = (math.floor(sx + dx), math.floor(sy + dy), math.floor(sz + dz))
+    leaf_blocked = False
+    d = 0.45
+    while d < dist - 0.55:
+        frac = d / dist
+        gx = math.floor(sx + vx * frac)
+        gy = math.floor(sy + eye + vy * frac)
+        gz = math.floor(sz + vz * frac)
+        if (gx, gy, gz) == target_cell:
+            break
+        if not (GRID_MIN[0] <= gx <= GRID_MAX[0] and GRID_MIN[1] <= gy <= GRID_MAX[1]
+                and GRID_MIN[2] <= gz <= GRID_MAX[2]):
+            break
+        code = int(grid[grid_index(gx, gy, gz)])
+        if code == 3:
+            leaf_blocked = True
+        elif code != 1:
+            return False, leaf_blocked
+        d += 0.45
+    return True, leaf_blocked
+
+
+def compute_aux_targets(state, priv, log_max_dist=10.0, animal_max_dist=10.0, drop_max_dist=5.0,
+                        fov_h_half=38.0, fov_v_half=38.0, pov_size=64):
+    """基于训练期特权观测构造视觉辅助监督标签。
+
+    返回 (target, valid)，均为 float32[3, 4]：
+    - 3 类：0=log, 1=animal, 2=meat_drop
+    - 4 列：0=visible, 1=ray_hit, 2=rel_yaw(÷180), 3=rel_pitch(÷90)
+    仅用于训练期辅助损失和诊断，绝不进入推理输入。
+    """
+    target = np.zeros((AUX_NUM_CLASSES, AUX_NUM_FIELDS), dtype=np.float32)
+    valid = np.zeros((AUX_NUM_CLASSES, AUX_NUM_FIELDS), dtype=np.float32)
+    if priv is None:
+        return target, valid
+
+    yaw0 = float(state.get("yaw", 0.0))
+    pitch0 = float(state.get("pitch", 0.0))
+    ray = priv.get("ray")
+    has_ray = "ray" in priv
+
+    # ---- Class 0: log
+    if priv.get("logs") is not None:
+        valid[0, 0] = 1.0
+        if has_ray:
+            valid[0, 1] = 1.0
+        ray_hit_log = bool(ray and ray.get("hit") == "block" and ray.get("type") == "log"
+                           and float(ray.get("distance", 99.0)) <= 4.0)
+        if ray_hit_log:
+            target[0, 1] = 1.0
+        best_log = None
+        for pt in priv.get("logs") or ():
+            if not (-0.5 <= pt[1] <= 3.6):
+                continue
+            tyaw, tpitch, horiz = _point_angles(*pt)
+            if horiz > log_max_dist:
+                continue
+            dyaw = _wrap_deg(tyaw - yaw0)
+            dpitch = float(np.clip(tpitch - pitch0, -90.0, 90.0))
+            if abs(dyaw) > fov_h_half or abs(dpitch) > fov_v_half:
+                continue
+            clear, leaf_blocked = line_of_sight_clear(state, priv, pt)
+            if not clear:
+                continue
+            # 准星命中优先，其次最近无树叶遮挡原木
+            score = horiz + (1.5 if leaf_blocked else 0.0)
+            if ray_hit_log:
+                score = abs(dyaw) * 0.1 + abs(dpitch) * 0.1 + horiz * 0.3
+            if best_log is None or score < best_log[0]:
+                best_log = (score, dyaw, dpitch)
+        if best_log is not None:
+            target[0, 0] = 1.0
+            target[0, 2] = best_log[1] / 180.0
+            target[0, 3] = best_log[2] / 90.0
+            valid[0, 2] = 1.0
+            valid[0, 3] = 1.0
+        elif ray_hit_log:
+            target[0, 0] = 1.0
+            valid[0, 2] = 1.0
+            valid[0, 3] = 1.0
+
+    # ---- Class 1: animal & Class 2: meat_drop
+    entities = priv.get("entities")
+    if entities is not None:
+        valid[1, 0] = 1.0
+        valid[2, 0] = 1.0
+        if has_ray:
+            valid[1, 1] = 1.0
+        ray_hit_animal = bool(ray and ray.get("hit") == "entity" and ray.get("type") in ANIMALS
+                              and float(ray.get("distance", 99.0)) <= 3.2)
+        if ray_hit_animal:
+            target[1, 1] = 1.0
+        best_animal = None
+        best_drop = None
+        for ent in entities:
+            name = ent.get("name", "")
+            dy = float(ent.get("dy", 0.0))
+            if not (-1.5 <= dy <= 1.5):
+                continue
+            dx, dz = float(ent.get("dx", 0.0)), float(ent.get("dz", 0.0))
+            if name in ANIMALS:
+                aim_y = dy + _AUX_AIM_HEIGHT.get(name, 0.5)
+                tyaw, tpitch, horiz = _point_angles(dx, aim_y, dz)
+                if horiz > animal_max_dist or estimated_pixel_size(name, horiz, pov_size=pov_size) < MIN_ANIMAL_PX:
+                    continue
+                dyaw = _wrap_deg(tyaw - yaw0)
+                dpitch = float(np.clip(tpitch - pitch0, -90.0, 90.0))
+                if abs(dyaw) > fov_h_half or abs(dpitch) > fov_v_half:
+                    continue
+                clear, _ = line_of_sight_clear(state, priv, (dx, aim_y, dz))
+                if not clear:
+                    continue
+                score = horiz + (0.0 if name in _LARGE_ANIMALS else 3.0)
+                if ray_hit_animal and ray.get("type") == name:
+                    score = abs(dyaw) * 0.1 + horiz * 0.2 - 5.0
+                if best_animal is None or score < best_animal[0]:
+                    best_animal = (score, dyaw, dpitch)
+            elif name in MEAT_DROPS:
+                tyaw, tpitch, horiz = _point_angles(dx, dy + 0.15, dz)
+                if horiz > drop_max_dist or estimated_pixel_size(name, horiz, pov_size=pov_size) < MIN_DROP_PX:
+                    continue
+                dyaw = _wrap_deg(tyaw - yaw0)
+                dpitch = float(np.clip(tpitch - pitch0, -90.0, 90.0))
+                if abs(dyaw) > fov_h_half or abs(dpitch) > fov_v_half:
+                    continue
+                clear, _ = line_of_sight_clear(state, priv, (dx, dy + 0.25, dz))
+                if not clear:
+                    continue
+                if best_drop is None or horiz < best_drop[0]:
+                    best_drop = (horiz, dyaw, dpitch)
+        if best_animal is not None:
+            target[1, 0] = 1.0
+            target[1, 2] = best_animal[1] / 180.0
+            target[1, 3] = best_animal[2] / 90.0
+            valid[1, 2] = 1.0
+            valid[1, 3] = 1.0
+        elif ray_hit_animal:
+            target[1, 0] = 1.0
+            valid[1, 2] = 1.0
+            valid[1, 3] = 1.0
+        if best_drop is not None:
+            target[2, 0] = 1.0
+            target[2, 2] = best_drop[1] / 180.0
+            target[2, 3] = best_drop[2] / 90.0
+            valid[2, 2] = 1.0
+            valid[2, 3] = 1.0
+
+    return target, valid
+
+
 # ---------------------------------------------------------------- MineRL handler（需要 minerl）
 
 
@@ -240,27 +442,176 @@ def _build_handlers():
     return GridCodes, EntityTable, RayObservation
 
 
-def make_privileged_env(world_seed, action_repeat=8, strip_reward=False,
-                        resolution=(64, 64)):
-    """训练环境：标准 SurviveDay 规格 + 三个特权观测。包装器原样复用。"""
-    from survive_day.constants import MAX_EPISODE_STEPS
-    from survive_day.survive_specs import SurviveDayEnvSpec, require_java8
-    from survive_day.wrappers import SurviveDayWrapper
+# ---------------------------------------------------------------- 训练期中段开局配置（反向课程，仅用于特权训练环境）
 
-    require_java8()
+MID_CHAIN_PROFILES = {
+    "hunt": {
+        "inventory": [
+            {"type": "wooden_sword", "quantity": 1},
+            {"type": "wooden_pickaxe", "quantity": 1},
+            {"type": "planks", "quantity": 2},
+            {"type": "stick", "quantity": 2},
+        ],
+        "mock_near_animals": True,
+    },
+    "eat": {
+        "inventory": [
+            {"type": "wooden_sword", "quantity": 1},
+            {"type": "beef", "quantity": 3},
+        ],
+        "food": 12,
+        "food_saturation": 0.0,
+    },
+    "eat_hunt": {
+        "inventory": [
+            {"type": "wooden_sword", "quantity": 1},
+            {"type": "wooden_pickaxe", "quantity": 1},
+        ],
+        "food": 14,
+        "food_saturation": 0.0,
+        "mock_near_animals": True,
+    },
+    "torch": {
+        "inventory": [
+            {"type": "wooden_pickaxe", "quantity": 1},
+            {"type": "stick", "quantity": 4},
+            {"type": "coal", "quantity": 2},
+            {"type": "cobblestone", "quantity": 1},
+            {"type": "dirt", "quantity": 4},
+        ],
+    },
+    "torch_mine": {
+        "inventory": [
+            {"type": "wooden_pickaxe", "quantity": 1},
+            {"type": "stick", "quantity": 4},
+            {"type": "planks", "quantity": 4},
+        ],
+    },
+    "shelter_torch": {
+        "inventory": [
+            {"type": "wooden_pickaxe", "quantity": 1},
+            {"type": "wooden_sword", "quantity": 1},
+            {"type": "dirt", "quantity": 8},
+            {"type": "torch", "quantity": 4},
+            {"type": "beef", "quantity": 2},
+        ],
+        "food": 13,
+        "food_saturation": 0.0,
+        "start_time": 10800,
+    },
+}
+
+_AUTO_TASK_PROFILE = {
+    "hunt": "hunt",
+    "eat": "eat",
+    "torch": "torch",
+    "shelter": "shelter_torch",
+}
+
+
+def resolve_start_profile(profile_spec, task_name=None):
+    """解析训练期中段开局配置：支持 None/'none'、'auto'（按任务匹配）、预置名或自定义 dict。"""
+    if profile_spec is None:
+        return None
+    if isinstance(profile_spec, dict):
+        return dict(profile_spec)
+    key = str(profile_spec).strip()
+    if not key or key.lower() == "none":
+        return None
+    if key.lower() == "auto":
+        mapped = _AUTO_TASK_PROFILE.get(str(task_name or ""))
+        return dict(MID_CHAIN_PROFILES[mapped]) if mapped else None
+    if key not in MID_CHAIN_PROFILES:
+        raise ValueError(f"Unknown start_profile {key!r}; expected 'none', 'auto', or one of {sorted(MID_CHAIN_PROFILES)}")
+    return dict(MID_CHAIN_PROFILES[key])
+
+
+def _build_start_handlers(profile):
+    """将 start_profile 转成 Malmo AgentStart handlers（修补 MineRL 0.4.4 StartingFood XML 拼写 bug）。"""
+    if not profile:
+        return []
+    from minerl.herobraine.hero import handlers
+
+    class _FixedStartingFoodAgentStart(handlers.StartingFoodAgentStart):
+        def xml_template(self) -> str:
+            if self.food_saturation is None:
+                return '<StartingFood food="{{ food }}"/>'
+            return '<StartingFood food="{{ food }}" foodSaturation="{{ food_saturation }}"/>'
+
+    out = []
+    inv = profile.get("inventory")
+    if inv:
+        out.append(handlers.SimpleInventoryAgentStart(list(inv)))
+    if "food" in profile and profile["food"] is not None:
+        sat = profile.get("food_saturation")
+        out.append(_FixedStartingFoodAgentStart(
+            food=int(profile["food"]),
+            food_saturation=None if sat is None else float(sat),
+        ))
+    return out
+
+
+def build_privileged_spec(world_seed, resolution=(64, 64), start_profile=None):
+    """构造训练专用特权 EnvSpec（不启动 Minecraft，便于校验 XML 与按局动态切换 start_profile）。"""
+    from minerl.herobraine.hero import handlers
+    from survive_day.survive_specs import SurviveDayEnvSpec
+
     grid_cls, entity_cls, ray_cls = _build_handlers()
 
     class PrivilegedSurviveDaySpec(SurviveDayEnvSpec):
+        def __init__(self, world_seed, resolution=(64, 64), start_profile=None):
+            self.start_profile = resolve_start_profile(start_profile)
+            super().__init__(world_seed=world_seed, resolution=resolution)
+
         def create_observables(self):
             return super().create_observables() + [grid_cls(), entity_cls(), ray_cls()]
 
-    spec = PrivilegedSurviveDaySpec(world_seed=world_seed, resolution=resolution)
+        def create_agent_start(self):
+            return super().create_agent_start() + _build_start_handlers(self.start_profile)
+
+        def create_server_initial_conditions(self):
+            start_time = int((self.start_profile or {}).get("start_time", 0))
+            if start_time <= 0:
+                return super().create_server_initial_conditions()
+            return [
+                handlers.TimeInitialCondition(allow_passage_of_time=True, start_time=start_time),
+                handlers.WeatherInitialCondition("clear"),
+                handlers.SpawningInitialCondition(allow_spawning=True),
+            ]
+
+    return PrivilegedSurviveDaySpec(world_seed=world_seed, resolution=resolution, start_profile=start_profile)
+
+
+def make_privileged_env(world_seed, action_repeat=8, strip_reward=False,
+                        resolution=(64, 64), start_profile=None):
+    """训练环境：标准 SurviveDay 规格 + 三个特权观测 + 可选中段开局。包装器原样复用。"""
+    from survive_day.constants import MAX_EPISODE_STEPS
+    from survive_day.survive_specs import require_java8
+    from survive_day.wrappers import SurviveDayWrapper
+
+    require_java8()
+    spec = build_privileged_spec(world_seed=world_seed, resolution=resolution, start_profile=start_profile)
     return SurviveDayWrapper(
         spec.make(),
         action_repeat=action_repeat,
         strip_reward=strip_reward,
         max_episode_steps=MAX_EPISODE_STEPS,
     )
+
+
+def set_start_profile(env, profile):
+    """不重启 Minecraft 切换下一局的训练中段开局配置（仅对 PrivilegedSurviveDaySpec 生效）。"""
+    resolved = resolve_start_profile(profile)
+    base = env
+    for _ in range(10):
+        spec = getattr(base, "task", None)
+        if spec is not None and hasattr(spec, "start_profile"):
+            spec.start_profile = resolved
+            return True
+        base = getattr(base, "env", None)
+        if base is None:
+            break
+    return False
 
 
 def set_world_seed(env, seed):

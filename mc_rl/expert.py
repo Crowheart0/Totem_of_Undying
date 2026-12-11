@@ -10,7 +10,7 @@ from collections import defaultdict
 import numpy as np
 
 from mc_rl.features import MEAT_ITEMS
-from mc_rl.privileged import ANIMALS, MEAT_DROPS
+from mc_rl.privileged import ANIMALS, MEAT_DROPS, MIN_ANIMAL_PX, MIN_DROP_PX, estimated_pixel_size
 
 EYE = 1.62
 REACH = 4.0
@@ -18,8 +18,12 @@ NIGHT_START = 13000
 WATER = 7
 LAVA = 8
 ANIMAL_AIM_HEIGHT = {"Cow": 0.8, "Pig": 0.45, "Sheep": 0.6, "Chicken": 0.3, "Rabbit": 0.25}
-HUNT_MAX_DIST = 20.0
-DROP_MAX_DIST = 10.0
+LARGE_ANIMALS = frozenset({"Cow", "Pig", "Sheep"})
+HUNT_MAX_DIST = 10.0
+DROP_MAX_DIST = 5.0
+HUNT_FOV_H_HALF = 45.0
+HUNT_FOV_H_CLOSE = 65.0
+HUNT_FOV_V_HALF = 42.0
 
 
 def wrap(angle):
@@ -36,13 +40,15 @@ def target_angles(dx, dy, dz):
 
 class Expert:
     def __init__(self, seed=0, eat_below=15, shelter_tick=10800, hunt_until=9000, safe_shelter_tick=2400,
-                 chop_reach=2.4):
+                 chop_reach=2.4, use_attack_chase=True, pov_size=64):
         self.rng = np.random.default_rng(seed)
         self.safe_shelter_tick = safe_shelter_tick
         self.eat_below = eat_below
         self.shelter_tick = shelter_tick
         self.hunt_until = hunt_until
         self.chop_reach = float(chop_reach)
+        self.use_attack_chase = bool(use_attack_chase)
+        self.pov_size = int(pov_size)
         self.reset(None)
 
     def reset(self, task):
@@ -302,16 +308,15 @@ class Expert:
         return state["air"] < 290 or (state["dy"] < -8 and state.get("sky", 1.0) < 0.5)
 
     def wander(self, state, priv=None):
-        """没有目标时的探索：沿固定顺时针方向避障、躲水和悬崖（去除随机左右转噪声，便于学生模仿）。"""
+        """没有目标时的探索：沿固定顺时针方向避障、躲水和悬崖（去除隐藏取模与随机转向，保证学生可模仿）。"""
         if self.in_danger(state):
             return self.go_home(state, self.mem)
         if abs(state["pitch"]) > 20:
             return "look_level"
-        self.wander_steps += 1
         if self._should_avoid_ahead(state, priv):
             return "turn_right_big"
-        if self.wander_steps % 40 == 0:
-            return "turn_right"
+        if state.get("no_progress", 0) >= 6:
+            return "turn_right_big"
         return self._go(state, priv)
 
     # ------------------------------------------------------------ 技能
@@ -438,7 +443,7 @@ class Expert:
             return "chop"
         if kinds == ("log",):
             return self._go(state, priv)
-        return "forward" if self.chops % 5 == 4 else "chop"
+        return "forward" if state.get("no_progress", 0) >= 3 else "chop"
 
     def _blocks(self, priv, kinds):
         from mc_rl.privileged import CODE_NAMES, GRID_MIN, GRID_SHAPE
@@ -470,6 +475,19 @@ class Expert:
     def _same_hunt_target(first, second):
         return first[0] == second[0] and math.dist(first[1], second[1]) < 3.0
 
+    def _choose_attack_macro(self, state, priv, distance, has_grid):
+        """中近距（1.5–3.2 格）且前方安全时持木剑使用 attack_chase 顺势贴脸追击；贴脸或有障碍时原地 attack。"""
+        if (
+            has_grid
+            and self.use_attack_chase
+            and state.get("hand") == "wooden_sword"
+            and 1.5 <= distance <= 3.2
+            and not self._hazard_ahead(state, priv)
+            and not self._wall_ahead(state, priv)
+        ):
+            return "attack_chase"
+        return "attack"
+
     def hunt(self, state, priv):
         if state["wooden_sword"] >= 1 and state["hand"] != "wooden_sword":
             return "equip_sword"
@@ -492,9 +510,24 @@ class Expert:
                 continue
             horiz = math.hypot(entity["dx"], entity["dz"])
             is_drop = name in MEAT_DROPS
-            # 真实世界限制在学生 64×64 可分辨的近距离内，避免追击 20+ 格外看不见的小动物
-            if has_grid and horiz > (DROP_MAX_DIST if is_drop else HUNT_MAX_DIST):
-                continue
+            # 真实世界严格遵守 pov_size×pov_size 可视边界：收紧距离 + 投影像素尺寸 + 视野角 + 视线无遮挡，
+            # 消除 1–2 像素远距鸡/兔与穿墙/背身转向噪声。
+            if has_grid:
+                if horiz > (DROP_MAX_DIST if is_drop else HUNT_MAX_DIST):
+                    continue
+                min_px = MIN_DROP_PX if is_drop else MIN_ANIMAL_PX
+                if estimated_pixel_size(name, horiz, pov_size=self.pov_size) < min_px:
+                    continue
+                aim_y = entity["dy"] + (0.2 if is_drop else ANIMAL_AIM_HEIGHT.get(name, 0.5))
+                eyaw, epitch, _ = target_angles(entity["dx"], aim_y, entity["dz"])
+                ang_h = abs(wrap(eyaw - state["yaw"]))
+                ang_v = abs(epitch - state["pitch"])
+                fov_h_limit = HUNT_FOV_H_CLOSE if horiz <= 3.5 else HUNT_FOV_H_HALF
+                if ang_h > fov_h_limit or ang_v > HUNT_FOV_V_HALF:
+                    continue
+                clear, _ = self._line_of_sight(state, priv, (entity["dx"], aim_y, entity["dz"]))
+                if not clear:
+                    continue
             pos = (state["x"] + entity["dx"], state["y"] + entity["dy"], state["z"] + entity["dz"])
             goal = (name, pos)
             if any(self._same_hunt_target(goal, failed) for failed, _ in self.hunt_blacklist):
@@ -505,24 +538,23 @@ class Expert:
         if not candidates:
             self.hunt_target, self.hunt_tries = None, 0
             if not self.hunt_blacklist and ray and ray["hit"] == "entity" and ray["type"] in ANIMALS and ray["distance"] <= 3.2:
-                return "attack"
+                return self._choose_attack_macro(state, priv, float(ray["distance"]), has_grid)
             return self.wander(state, priv)
 
         if ray and ray["hit"] == "entity" and ray["type"] in ANIMALS and ray["distance"] <= 3.2:
             if not any(is_drop for _, _, is_drop, _ in candidates):
-                return "attack"
+                return self._choose_attack_macro(state, priv, float(ray["distance"]), has_grid)
 
         def _hunt_score(row):
             entity, _, is_drop, horiz = row
-            aim_y = entity["dy"] + ANIMAL_AIM_HEIGHT.get(entity["name"], 0.5)
+            aim_y = entity["dy"] + (0.2 if is_drop else ANIMAL_AIM_HEIGHT.get(entity["name"], 0.5))
             yaw, _, _ = target_angles(entity["dx"], aim_y, entity["dz"])
             ang = abs(wrap(yaw - state["yaw"]))
-            clear, _ = self._line_of_sight(state, priv, (entity["dx"], aim_y, entity["dz"]))
             score = horiz - (6.0 if is_drop else 0.0)
-            if ang > 50.0:
-                score += 3.0 + 0.02 * ang
-            if not clear:
-                score += 6.0
+            if not is_drop and entity["name"] not in LARGE_ANIMALS:
+                score += 3.5  # 优先体积更大、64×64 更清晰的牛/猪/羊
+            if ang > 40.0:
+                score += 2.0 + 0.02 * ang
             return score
 
         target, goal, is_drop, horiz = min(candidates, key=_hunt_score)
@@ -556,9 +588,11 @@ class Expert:
         if ray and ray["hit"] == "block" and ray["distance"] < distance:
             if ray["type"] == "leaves":
                 return "chop"
-            # 被石头/泥土挡住时不再徒劳挥剑，改为绕行靠近
-            return "turn_right_big" if self.hunt_tries % 4 == 3 else self._go(state, priv)
-        return "attack"
+            # 被石头/泥土挡住时不再徒劳挥剑，改为基于学生可观测 stuck / no_progress 绕行靠近
+            if state.get("stuck", 0) >= 2 or state.get("no_progress", 0) >= 3:
+                return "turn_right_big"
+            return self._go(state, priv)
+        return self._choose_attack_macro(state, priv, distance, has_grid)
 
     def eat(self, state):
         if state["hand"] not in MEAT_ITEMS or state.get(state["hand"], 0) < 1:
@@ -588,9 +622,10 @@ class Expert:
         if state["stick"] < need_sticks and state["planks"] >= 2:
             return "craft_stick"
         if need_table and state["crafting_table"] >= 1:
-            self.place_tries += 1
-            if self.place_tries % 3 == 0:
-                return "turn_right_big" if self.place_tries % 6 == 0 else "back"
+            fails = int(state.get("place_fails", 0))
+            # 完全基于学生可观测的 place_fails 驱动换位重试，消除隐藏 place_tries 取模冲突
+            if fails >= 2:
+                return "turn_right_big" if fails % 2 == 1 else "back"
             return "place_table"
         if want_tools and table_near:
             if sword_first:
@@ -643,8 +678,7 @@ class Expert:
         if depth is not None and depth >= 2:
             self.committed = True
             if completed:
-                if state["torch"] >= 1 and self.torch_place_tries < 2:
-                    self.torch_place_tries += 1
+                if state["torch"] >= 1 and state.get("torches_placed", 0) < 1 and state.get("torch_fails", 0) < 2:
                     return "place_torch"
                 return "sneak"
 
@@ -874,12 +908,13 @@ class Expert:
                     self._update_dig_stalls(state)
                     return "dig_down"
                 return self.wander(state, priv)
-            if state["torch"] >= 1 and torch_placed < 2:
-                self.torch_place_tries += 1
-                if self.torch_place_tries % 3 == 0:
-                    return "back" if self.torch_place_tries % 6 == 3 else "turn_right_big"
+            placed_cnt = max(int(torch_placed), int(state.get("torches_placed", 0)))
+            if state["torch"] >= 1 and placed_cnt < 2:
+                tf = int(state.get("torch_fails", 0))
+                if tf >= 2:
+                    return "turn_right_big" if tf % 2 == 1 else "back"
                 return "place_torch"
-            if state["coal"] >= 1 and state["torch"] < 1 and torch_placed < 2:
+            if state["coal"] >= 1 and state["torch"] < 1 and placed_cnt < 2:
                 return self._craft_torch_step(state, priv, allow_chop=True)
             if state["hand"] != "wooden_pickaxe":
                 return "equip_pickaxe"

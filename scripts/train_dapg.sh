@@ -5,6 +5,7 @@
 #   bash scripts/train_dapg.sh mock            # 10 秒：mock 环境联调 + 接口验收校验
 #   bash scripts/train_dapg.sh smoke           # 3-5 分钟：真实 Minecraft 短程冒烟（1 环境）
 #   bash scripts/train_dapg.sh train           # M3 主线：固定权重联合微调（staged=0）
+#   bash scripts/train_dapg.sh train_skills    # 进阶技能联合微调：纳入 hunt/eat/torch + 中段开局反向课程
 #   bash scripts/train_dapg.sh staged          # 对照组：5 阶段课程解锁（staged=1）
 #   bash scripts/train_dapg.sh ablation_no_bc  # 消融组：仅 BC 初始化 + 纯 PPO（关闭持续模仿损失）
 #   bash scripts/train_dapg.sh eval_val <ckpt> # 独立验证种子自测（不碰官方 10 评测种子）
@@ -135,6 +136,40 @@ PY
       --tasks "$TASKS" \
       --staged 0 \
       --task-weights "$TASK_WEIGHTS" \
+      --num-envs "$NUM_ENVS" \
+      --total-steps "$TOTAL_STEPS" \
+      --max-episodes "$MAX_EPISODES" \
+      --critic-warmup "$CRITIC_WARMUP" \
+      --bc-coef "$BC_COEF" \
+      --bc-decay "$BC_DECAY" \
+      --bc-min "$BC_MIN" \
+      --lr "$LR" \
+      --seed "$SEED" \
+      --device "$DEVICE"
+    ;;
+
+  train_skills)
+    setup_real_env
+    RUN_DIR="${RUN_DIR:-runs/dapg_skills}"
+    NUM_ENVS="${NUM_ENVS:-2}"
+    TOTAL_STEPS="${TOTAL_STEPS:-100000}"
+    MAX_EPISODES="${MAX_EPISODES:-120}"
+    BC_COEF="${BC_COEF:-0.5}"
+    BC_DECAY="${BC_DECAY:-0.96}"
+    BC_MIN="${BC_MIN:-0.02}"
+    CRITIC_WARMUP="${CRITIC_WARMUP:-3}"
+    START_PROFILE="${START_PROFILE:-auto}"
+    SKILL_TASKS="${SKILL_TASKS:-wood,craft,tools,hunt,eat,torch,survive_day}"
+    SKILL_WEIGHTS="${SKILL_WEIGHTS:-{\"wood\":0.12,\"craft\":0.08,\"tools\":0.12,\"hunt\":0.16,\"eat\":0.10,\"torch\":0.12,\"survive_day\":0.30}}"
+    echo "[train_skills] 进阶技能 DAPG 联合训练 -> $RUN_DIR (init=$INIT_CKPT, start_profile=$START_PROFILE, device=$DEVICE)"
+    python scripts/mcrl.py ppo \
+      --run "$RUN_DIR" \
+      --init "$INIT_CKPT" \
+      --pov-size "$POV_SIZE" \
+      --tasks "$SKILL_TASKS" \
+      --staged 0 \
+      --task-weights "$SKILL_WEIGHTS" \
+      --start-profile "$START_PROFILE" \
       --num-envs "$NUM_ENVS" \
       --total-steps "$TOTAL_STEPS" \
       --max-episodes "$MAX_EPISODES" \

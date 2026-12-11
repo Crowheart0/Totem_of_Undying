@@ -258,6 +258,7 @@ def ppo_update(model, optimizer, data, cfg, bc_coef, device, value_only=False):
     n = len(data["actions"])
     idx = np.arange(n)
     stats = defaultdict(list)
+    use_gru = getattr(model, "gru_hidden", 0) > 0 and "hx" in data
     for _ in range(cfg["epochs"]):
         np.random.shuffle(idx)
         stop = False
@@ -269,16 +270,22 @@ def ppo_update(model, optimizer, data, cfg, bc_coef, device, value_only=False):
             adv = torch.as_tensor(data["adv"][mb], device=device)
             ret = torch.as_tensor(data["ret"][mb], device=device)
             labels = torch.as_tensor(data["labels"][mb], device=device)
+            mb_hx = torch.as_tensor(data["hx"][mb], dtype=torch.float32, device=device).unsqueeze(0) if use_gru else None
             optimizer.zero_grad()
             if value_only:
                 with torch.no_grad():
                     feats = model.features(obs)
+                    if use_gru:
+                        feats, _ = model._step_gru(feats, mb_hx)
                 value = model.v(feats).squeeze(-1)
                 vf = F.mse_loss(value, ret)
                 (cfg["vf_coef"] * vf).backward()
                 stats["vf_loss"].append(float(vf.detach()))
             else:
-                logits, value = model(obs)
+                if use_gru:
+                    logits, value, _ = model.forward_with_state(obs, hx=mb_hx)
+                else:
+                    logits, value = model(obs)
                 loss, part = ppo_loss(logits, value, obs["mask"], actions, old_logp, adv, ret, labels,
                                       cfg["clip"], cfg["vf_coef"], cfg["ent_coef"], bc_coef)
                 for key, val in part.items():
@@ -310,14 +317,22 @@ def train_ppo(vec, cfg, run_dir, init=None, device="cuda", log_fn=print):
     if min(cfg["total_steps"], cfg["max_episodes"], cfg["rollout_steps"], cfg["save_every"]) < 1:
         raise ValueError("Training budgets and rollout/save intervals must be positive")
     rng = np.random.default_rng(cfg["seed"] + 1)
-    from mc_rl.features import vector_size
+    from mc_rl.features import stacked_vector_size
     from mc_rl.macros import NUM_MACROS
 
     if init is not None:
         model = init.to(device)
     else:
-        model = ActorCritic(vector_size(len(TASKS)), NUM_MACROS, arch=cfg["arch"],
-                            pov_size=cfg.get("pov_size", 64)).to(device)
+        fs = max(1, int(cfg.get("frame_stack", 1)))
+        fs_meta = bool(cfg.get("frame_stack_meta", True))
+        model = ActorCritic(
+            stacked_vector_size(fs, len(TASKS), include_meta=fs_meta), NUM_MACROS, arch=cfg["arch"],
+            pov_size=cfg.get("pov_size", 64), frame_stack=fs,
+            coord_conv=bool(cfg.get("coord_conv", False)),
+            frame_stack_meta=fs_meta,
+            gru_hidden=int(cfg.get("gru_hidden", 0)),
+        ).to(device)
+    use_gru = getattr(model, "gru_hidden", 0) > 0
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg["lr"], eps=1e-5)
     logger = Logger(run_dir)
     with open(os.path.join(run_dir, "config.json"), "w") as handle:
@@ -341,11 +356,12 @@ def train_ppo(vec, cfg, run_dir, init=None, device="cuda", log_fn=print):
     start = time.time()
     obs = list(obs)
     labels = list(labels)
+    hx = model.init_hidden(n_env, device) if use_gru else None
     while (total_ticks < cfg["total_ticks"] and decision_steps < cfg["total_steps"]
            and episodes_done < cfg["max_episodes"]):
         # ---- 异步采样：每个环境各采 T 步。谁先回来先算谁的动作，Minecraft 重置只卡住它自己。
         buf = [defaultdict(list) for _ in range(n_env)]
-        pending = {}  # 环境 -> 发出动作时的 (vec, pov, mask, action, logp, value, label)
+        pending = {}  # 环境 -> 发出动作时的 (vec, pov, mask, action, logp, value, label, hx_pre)
         counts = np.zeros(n_env, dtype=np.int64)
 
         def send(indices):
@@ -357,11 +373,18 @@ def train_ppo(vec, cfg, run_dir, init=None, device="cuda", log_fn=print):
                 return
             batch = as_batch([obs[i] for i in indices])
             with torch.no_grad():
-                action, logp, value = model.act(to_tensors(batch, device))
+                if use_gru:
+                    hx_sub = hx[:, indices]
+                    hx_pre = hx_sub[0].detach().cpu().numpy().copy()
+                    action, logp, value, new_hx = model.act_with_state(to_tensors(batch, device), hx=hx_sub)
+                    hx[:, indices] = new_hx
+                else:
+                    hx_pre = None
+                    action, logp, value = model.act(to_tensors(batch, device))
             action, logp, value = action.cpu().numpy(), logp.cpu().numpy(), value.cpu().numpy()
             for j, i in enumerate(indices):
                 pending[i] = (batch["vec"][j], batch["pov"][j], batch["mask"][j], action[j], logp[j], value[j],
-                              labels[i])
+                              labels[i], None if hx_pre is None else hx_pre[j])
                 record = bool(cfg["replay_every"]) and i == 0 and (env0_episodes + 1) % cfg["replay_every"] == 0
                 vec.step_one(i, action[j], curriculum.sample(), int(rng.choice(seeds)), record)
 
@@ -369,7 +392,7 @@ def train_ppo(vec, cfg, run_dir, init=None, device="cuda", log_fn=print):
         while pending:
             again = []
             for i, (new_obs, reward, done, info, new_label) in vec.poll(set(pending)):
-                vec_i, pov_i, mask_i, a_i, logp_i, v_i, label_i = pending.pop(i)
+                vec_i, pov_i, mask_i, a_i, logp_i, v_i, label_i, hx_i = pending.pop(i)
                 decision_steps += 1
                 if "ticks" in info:
                     total_ticks += max(0, int(info["ticks"]) - int(prev_ticks[i]))
@@ -382,14 +405,23 @@ def train_ppo(vec, cfg, run_dir, init=None, device="cuda", log_fn=print):
                 r = float(np.clip(raw / max(scale, 1e-6), -10.0, 10.0))
                 if done and info.get("truncated") and "final_obs" in info:
                     with torch.no_grad():
-                        _, v_final = model(to_tensors(as_batch([info["final_obs"]]), device))
+                        if use_gru:
+                            _, v_final, _ = model.forward_with_state(
+                                to_tensors(as_batch([info["final_obs"]]), device), hx=hx[:, i:i + 1]
+                            )
+                        else:
+                            _, v_final = model(to_tensors(as_batch([info["final_obs"]]), device))
                     r += cfg["gamma"] * float(v_final)
                 b = buf[i]
                 for key, value in (("vec", vec_i), ("pov", pov_i), ("mask", mask_i), ("actions", a_i),
                                    ("logp", logp_i), ("values", v_i), ("rewards", r), ("dones", float(done)),
                                    ("labels", label_i)):
                     b[key].append(value)
+                if use_gru:
+                    b["hx"].append(hx_i)
                 if done:
+                    if use_gru:
+                        hx[:, i] = 0.0
                     prev_ticks[i] = 0
                     running_ret[i] = 0.0
                     if i == 0:
@@ -412,7 +444,10 @@ def train_ppo(vec, cfg, run_dir, init=None, device="cuda", log_fn=print):
                 send(again)
         # ---- 逐环境 GAE
         with torch.no_grad():
-            _, last_value = model(to_tensors(as_batch(obs), device))
+            if use_gru:
+                _, last_value, _ = model.forward_with_state(to_tensors(as_batch(obs), device), hx=hx)
+            else:
+                _, last_value = model(to_tensors(as_batch(obs), device))
         last_value = last_value.cpu().numpy()
         parts = defaultdict(list)
         for i in range(n_env):
@@ -423,7 +458,10 @@ def train_ppo(vec, cfg, run_dir, init=None, device="cuda", log_fn=print):
                                    cfg["gamma"], cfg["lam"])
             parts["adv"].append(adv)
             parts["ret"].append(ret)
-            for key in ("vec", "pov", "mask", "actions", "logp", "labels"):
+            keys = ("vec", "pov", "mask", "actions", "logp", "labels", "hx") if use_gru else (
+                "vec", "pov", "mask", "actions", "logp", "labels"
+            )
+            for key in keys:
                 parts[key].append(np.asarray(b[key]))
         cat = lambda key: np.concatenate(parts[key])  # noqa: E731
         data = {
@@ -432,6 +470,8 @@ def train_ppo(vec, cfg, run_dir, init=None, device="cuda", log_fn=print):
             "adv": cat("adv").astype(np.float32), "ret": cat("ret").astype(np.float32),
             "labels": cat("labels").astype(np.int64),
         }
+        if use_gru:
+            data["hx"] = cat("hx").astype(np.float32)
         warm = init is not None and update < cfg["critic_warmup"]
         # 这批成绩是更新前的策略打出来的：best.pt 存更新前的权重
         acting_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}

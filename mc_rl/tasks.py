@@ -174,6 +174,7 @@ DENSE_BASE = {
     "night_exposed": 0.0,  # 夜里露天每 8 刻
     "night_sheltered": 0.0,  # 夜里在坑中每 8 刻
     "approach": 0.0,  # 特权塑形：靠近目标每格
+    "attack_hit": 0.0,  # 特权塑形：持木剑准星命中动物时的稠密奖励（每局封顶防刷分）
     "invalid": 0.0,  # 选到被掩码屏蔽的动作（理论上不会发生）
 }
 
@@ -267,7 +268,7 @@ TASKS = (
             M("healthy", "结束时生命 ≥ 14", 25, 3, end_life_at_least(14), ["meat1"], at_end=True),
         ],
         success="meat1",
-        dense=dense(approach=0.05),
+        dense=dense(approach=0.05, attack_hit=0.5),
         approach="animal",
         stage=2,
         skills=("attack", "forward", "turn_*"),
@@ -284,7 +285,7 @@ TASKS = (
             M("fed", "结束时饥饿 ≥ 18", 20, 3, end_food_at_least(18), ["ate"], at_end=True),
         ],
         success="ate",
-        dense=dense(approach=0.04, hunger=0.05),
+        dense=dense(approach=0.04, hunger=0.05, attack_hit=0.5),
         approach="animal",
         stage=2,
         skills=("equip_meat", "eat"),
@@ -512,6 +513,8 @@ class TaskTracker:
         self.approach_best = None
         self.min_life = 20.0
         self.achieved = {}
+        self._prev_priv = None
+        self._attack_hit_reward = 0.0
 
     @property
     def score(self):
@@ -525,10 +528,27 @@ class TaskTracker:
     def complete(self):
         return all(m.key in self.done for m in self.task.milestones if not m.at_end)
 
-    def start(self, state, mem):
+    def start(self, state, mem, preseed=False, privileged=None):
         self.state = state
         self.prev = state
         self.mem = mem
+        self._prev_priv = privileged
+        self._attack_hit_reward = 0.0
+        if preseed:
+            # 中段开局（反向课程）时把初始自带物品计入前置进度并静默勾选已满足的前置里程碑（不发里程碑奖励），
+            # 让后续真正执行的技能动作（eat / craft_torch / place_torch / hunt）能够正常结算。
+            for item in ("log", "planks", "stick", "crafting_table", "wooden_pickaxe", "wooden_sword", "dirt",
+                         "cobblestone", "coal", "torch", "meat", "raw_meat", "cooked", "furnace"):
+                val = float(state.get(item, 0.0))
+                if val > 0:
+                    self.collected[item] = val
+            for milestone in self.task.milestones:
+                if milestone.at_end or milestone.key in self.done:
+                    continue
+                if any(need not in self.done for need in milestone.requires):
+                    continue
+                if milestone.check(self):
+                    self.done[milestone.key] = int(self.mem.ticks)
 
     def _track(self, prev, state, macro):
         for item in ("log", "planks", "stick", "crafting_table", "wooden_pickaxe", "wooden_sword", "dirt",
@@ -600,6 +620,17 @@ class TaskTracker:
                 elif dist < self.approach_best:
                     parts["approach"] = dense_table["approach"] * min(self.approach_best - dist, 2.0)
                     self.approach_best = dist
+        parts["attack_hit"] = 0.0
+        hit_coef = dense_table.get("attack_hit", 0.0)
+        if hit_coef > 0 and macro in ("attack", "attack_chase") and prev.get("hand") == "wooden_sword":
+            prev_ray = (self._prev_priv or {}).get("ray")
+            from mc_rl.privileged import ANIMALS
+            if (prev_ray and prev_ray.get("hit") == "entity" and prev_ray.get("type") in ANIMALS
+                    and float(prev_ray.get("distance", 99.0)) <= 3.5 and self._attack_hit_reward < 4.0):
+                bonus = min(float(hit_coef), 4.0 - self._attack_hit_reward)
+                parts["attack_hit"] = bonus
+                self._attack_hit_reward += bonus
+        self._prev_priv = privileged
         newly = []
         for milestone in self.task.milestones:
             if milestone.key in self.done:

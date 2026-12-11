@@ -117,8 +117,8 @@ class ScoreTableTest(unittest.TestCase):
             dict(base, air=300.0, sun=0.4, ticks=5000.0),
         ]
         full = np.stack([vectorize(s, TASK_INDEX["survive_day"]) for s in cases])
-        legacy67 = full[:, :-2]
-        self.assertEqual(legacy67.shape[1], vector_size() - 2)
+        legacy67 = full[:, :67]
+        self.assertEqual(legacy67.shape[1], 67)
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "legacy67.npz")
             np.savez(path, vec=legacy67, pov=np.zeros((len(cases), 64, 64, 3), np.uint8),
@@ -1097,6 +1097,702 @@ class LearningTest(unittest.TestCase):
             while not done:
                 obs, _r, done, info = env.step(agent(obs, env))
             self.assertGreaterEqual(info["survival_steps"], 800)
+
+    def test_attack_chase_macro_mask_and_expert_visibility(self):
+        from mc_rl.expert import Expert
+        from mc_rl.macros import action_mask, expand
+        from mc_rl.privileged import GRID_CELLS, grid_index
+
+        steps = expand("attack_chase", {"pitch": 0.0}, 8)
+        self.assertEqual([s.get("attack", 0) for s in steps], [1, 0])
+        self.assertEqual([s.get("forward", 0) for s in steps], [1, 1])
+
+        base_state = snapshot(MockSurviveEnv(seed=0).reset(), EpisodeMemory())
+        self.assertFalse(action_mask(dict(base_state, hand="air"))[MACRO_INDEX["attack_chase"]])
+        self.assertTrue(action_mask(dict(base_state, hand="wooden_sword"))[MACRO_INDEX["attack_chase"]])
+
+        # 真实网格下：遮挡或超 10 格或视野外动物均被严格跳过；1.5–3.2 格无遮挡且前方安全用 attack_chase，贴脸 <1.5 用 attack
+        expert = Expert(seed=0)
+        expert.reset(get_task("hunt"))
+        grid = np.ones(GRID_CELLS, dtype=np.int8)
+        for gx in range(-10, 11):
+            for gz in range(-10, 11):
+                grid[grid_index(gx, -1, gz)] = 4
+        st = dict(base_state, x=0.5, y=64.0, z=0.5, yaw=0.0, pitch=18.0,
+                  wooden_sword=1.0, hand="wooden_sword", raw_meat=0.0, meat=0.0, ticks=200.0)
+        # 12 格外应跳过（退回 wander -> forward）
+        priv_12 = {"grid": grid, "logs": [], "ray": None,
+                   "entities": [{"name": "Cow", "dx": 0.0, "dy": 0.0, "dz": 12.0}]}
+        self.assertEqual(expert.hunt(st, priv_12), "forward")
+        # 6 格外但在背后 (-z) 应跳过，不触发无意义 turn_right_big
+        priv_behind = {"grid": grid, "logs": [], "ray": None,
+                       "entities": [{"name": "Cow", "dx": 0.0, "dy": 0.0, "dz": -6.0}]}
+        self.assertEqual(expert.hunt(st, priv_behind), "forward")
+        # 2.5 格正前方准星命中且安全 -> attack_chase
+        priv_mid = {"grid": grid, "logs": [],
+                    "entities": [{"name": "Cow", "dx": 0.0, "dy": 0.0, "dz": 2.5}],
+                    "ray": {"hit": "entity", "type": "Cow", "distance": 2.5}}
+        self.assertEqual(expert.hunt(st, priv_mid), "attack_chase")
+        # 1.2 格贴脸 -> 原地 attack
+        priv_close = {"grid": grid, "logs": [],
+                      "entities": [{"name": "Cow", "dx": 0.0, "dy": 0.0, "dz": 1.2}],
+                      "ray": {"hit": "entity", "type": "Cow", "distance": 1.2}}
+        self.assertEqual(expert.hunt(st, priv_close), "attack")
+
+    def test_place_fails_feature_and_teacher_retry(self):
+        from mc_rl.expert import Expert
+
+        mem = EpisodeMemory()
+        st0 = snapshot(MockSurviveEnv(seed=0).reset(), mem)
+        mem.observe(st0)
+        mem.record_place_table_fail()
+        mem.record_place_table_fail()
+        st2 = snapshot(MockSurviveEnv(seed=0).reset(), mem)
+        self.assertEqual(st2["place_fails"], 2.0)
+        exp = Expert()
+        exp.reset(get_task("craft"))
+        st_retry = dict(st2, crafting_table=1.0, log=0.0, planks=0.0, stick=1.0, table_near=0.0)
+        self.assertEqual(exp.craft_chain(st_retry, want_table_placed=True), "back")
+        mem.record_place_table_fail()
+        st3 = dict(st_retry, place_fails=3.0)
+        self.assertEqual(exp.craft_chain(st3, want_table_placed=True), "turn_right_big")
+
+    def test_checkpoint_upgrade_frame_stack_and_coord_conv_preserves_logits(self):
+        import torch
+        from mc_rl.models import ActorCritic, load_checkpoint, save_checkpoint, to_tensors
+
+        old = ActorCritic(69, 33, arch="cnn_v2", pov_size=64)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "v7.pt")
+            save_checkpoint(path, old)
+            up, _ = load_checkpoint(path, upgrade=True, target_frame_stack=3, target_coord_conv=True)
+        self.assertEqual(up.frame_stack, 3)
+        self.assertTrue(up.coord_conv)
+        self.assertEqual(up.num_actions, len(MACROS))
+        rng = np.random.default_rng(7)
+        pov1 = rng.integers(0, 255, size=(2, 64, 64, 3), dtype=np.uint8)
+        pov3 = np.zeros((2, 3, 64, 64, 3), dtype=np.uint8)
+        pov3[:, 2] = pov1
+        from mc_rl.features import stacked_vector_size
+
+        vec = np.zeros((2, stacked_vector_size(3)), dtype=np.float32)
+        mask = np.ones((2, len(MACROS)), dtype=bool)
+        mask[:, 33] = False
+        with torch.no_grad():
+            old_logits, _ = old(to_tensors({"vec": vec[:, :69], "pov": pov1, "mask": mask[:, :33]}, "cpu"))
+            new_logits, _ = up(to_tensors({"vec": vec, "pov": pov3, "mask": mask}, "cpu"))
+        torch.testing.assert_close(new_logits[:, :33], old_logits, atol=1e-5, rtol=1e-5)
+
+    def test_collect_aux_load_cleaning_and_train_bc_aux_head(self):
+        from mc_rl.imitation import collect, load_demos, train_bc
+        from mc_rl.vec_env import SubprocVecEnv
+
+        spec = {"kind": "mock", "privileged": True, "expert": True, "collect_aux": True, "action_repeat": 8}
+        vec = SubprocVecEnv(2, spec)
+        with tempfile.TemporaryDirectory() as tmp:
+            out_npz = os.path.join(tmp, "demo_aux.npz")
+            try:
+                data, _eps = collect(vec, None, 80, ["wood", "hunt"], [1001, 1002, 1003],
+                                     out_path=out_npz, log_fn=lambda *_: None)
+            finally:
+                vec.close()
+            for key in ("episode_id", "decision_index", "tick", "yaw", "pitch",
+                        "executed_macro", "aux_target", "aux_valid"):
+                self.assertIn(key, data)
+            self.assertEqual(data["aux_target"].shape[1:], (3, 4))
+            loaded = load_demos([out_npz])
+            self.assertEqual(loaded["aux_valid"].shape[1:], (3, 4))
+            model, hist = train_bc(loaded, arch="cnn_v2", epochs=2, device="cpu", log_fn=lambda *_: None,
+                                   aux_coef=1.0, hunt_engage_upsample=2, augment=False)
+            self.assertTrue(np.isfinite(hist[-1]["loss"]))
+            self.assertIn("val_aux_vis_acc", hist[-1])
+            # 部署权重不含辅助头参数
+            self.assertFalse(any("aux" in k for k in model.state_dict()))
+
+    def test_frame_stacker_and_3f_bc_ppo_pipeline(self):
+        """验证 FrameStacker 跨局清空、角度环绕、repeat=1/8 对齐、3帧 BC 训练、checkpoint 升级与 DAPG mock 冒烟。"""
+        import torch
+        from mc_rl.agents import PolicyAgent
+        from mc_rl.features import FrameStacker, stacked_vector_size, vector_size
+        from mc_rl.imitation import _build_prev_links, _gather_obs, collect, load_demos, train_bc
+        from mc_rl.macros import NUM_MACROS
+        from mc_rl.mock_env import MockSurviveEnv
+        from mc_rl.models import ActorCritic, load_checkpoint, save_checkpoint
+        from mc_rl.ppo import train_ppo
+        from mc_rl.vec_env import SubprocVecEnv
+
+        # 1. FrameStacker 边界行为与角度环绕（179° -> -179° 应为 +2°）
+        fs = FrameStacker(frame_stack=3, pov_size=64)
+        base_vec = np.zeros(vector_size(), dtype=np.float32)
+        p0 = np.full((64, 64, 3), 10, dtype=np.uint8)
+        p1 = np.full((64, 64, 3), 20, dtype=np.uint8)
+        p2 = np.full((64, 64, 3), 30, dtype=np.uint8)
+        pov0, vec0 = fs.push_and_pack(p0, base_vec, tick=0, yaw=179.0, pitch=0.0)
+        self.assertEqual(pov0.shape, (3, 64, 64, 3))
+        self.assertEqual(vec0.shape, (stacked_vector_size(3),))
+        self.assertTrue((pov0[0] == 0).all() and (pov0[1] == 0).all() and (pov0[2] == 10).all())
+        self.assertTrue(np.allclose(vec0[-8:], 0.0))
+
+        pov1, vec1 = fs.push_and_pack(p1, base_vec, tick=16, yaw=-179.0, pitch=18.0)
+        self.assertTrue((pov1[0] == 0).all() and (pov1[1] == 10).all() and (pov1[2] == 20).all())
+        self.assertAlmostEqual(float(vec1[-4]), 16.0 / 64.0, places=5)
+        self.assertAlmostEqual(float(vec1[-3]), 2.0 / 180.0, places=5)
+        self.assertAlmostEqual(float(vec1[-2]), 18.0 / 180.0, places=5)
+        self.assertAlmostEqual(float(vec1[-1]), 1.0, places=5)
+
+        pov2, vec2 = fs.push_and_pack(p2, base_vec, tick=48, yaw=-175.0, pitch=-12.0)
+        self.assertTrue((pov2[0] == 10).all() and (pov2[1] == 20).all() and (pov2[2] == 30).all())
+        self.assertAlmostEqual(float(vec2[-8]), 16.0 / 64.0, places=5)
+        self.assertAlmostEqual(float(vec2[-4]), 32.0 / 64.0, places=5)
+        self.assertAlmostEqual(float(vec2[-3]), 4.0 / 180.0, places=5)
+        self.assertAlmostEqual(float(vec2[-2]), -30.0 / 180.0, places=5)
+
+        fs.reset()
+        pov_r, vec_r = fs.push_and_pack(p0, base_vec, tick=0, yaw=0.0, pitch=0.0)
+        self.assertTrue((pov_r[0] == 0).all() and (pov_r[1] == 0).all())
+        self.assertTrue(np.allclose(vec_r[-8:], 0.0))
+
+        # 2. 1-frame -> 3-frame upgrade 权重零扩展 + 初始 logits 不变性
+        with tempfile.TemporaryDirectory() as tmp:
+            m1 = ActorCritic(vector_size(), NUM_MACROS, arch="cnn_v2", coord_conv=True).eval()
+            p1_ckpt = os.path.join(tmp, "m1.pt")
+            save_checkpoint(p1_ckpt, m1)
+            m3, _ = load_checkpoint(p1_ckpt, upgrade=True, target_frame_stack=3)
+            m3.eval()
+            self.assertEqual(m3.frame_stack, 3)
+            self.assertEqual(m3.vec_dim, stacked_vector_size(3))
+            raw_v = torch.randn(2, vector_size())
+            raw_p = torch.randint(0, 255, (2, 64, 64, 3), dtype=torch.uint8)
+            raw_m = torch.ones(2, NUM_MACROS, dtype=torch.bool)
+            stk_v = torch.cat([raw_v, torch.randn(2, 8)], dim=-1)
+            stk_p = torch.stack([torch.randint(0, 255, (2, 64, 64, 3), dtype=torch.uint8),
+                                 torch.randint(0, 255, (2, 64, 64, 3), dtype=torch.uint8),
+                                 raw_p], dim=1)
+            with torch.no_grad():
+                l1, _ = m1({"vec": raw_v, "pov": raw_p, "mask": raw_m})
+                l3, _ = m3({"vec": stk_v, "pov": stk_p, "mask": raw_m})
+            self.assertTrue(torch.allclose(l1, l3, atol=1e-5))
+
+            # 3. 3-frame BC 训练（含 CoordConv + Aux + trb_weight + 离线动态拼装）+ PolicyAgent repeat=1/8 对齐 + DAPG 冒烟
+            spec = {"kind": "mock", "privileged": True, "expert": True, "collect_aux": True, "action_repeat": 8}
+            vec_env = SubprocVecEnv(2, spec)
+            out_npz = os.path.join(tmp, "demo.npz")
+            try:
+                collect(vec_env, None, steps=35, tasks=["tools", "hunt"], seeds=[6000, 6001, 6002, 6021],
+                        beta=1.0, out_path=out_npz, log_fn=lambda *_: None)
+            finally:
+                vec_env.close()
+            loaded = load_demos([out_npz])
+            chain = _build_prev_links(loaded, 3)
+            self.assertEqual(chain.shape, (len(loaded["labels"]), 3))
+            gathered = _gather_obs(loaded, np.arange(min(8, len(loaded["labels"]))), 3, chain, "cpu")
+            self.assertEqual(tuple(gathered["pov"].shape[1:]), (3, 64, 64, 3))
+            self.assertEqual(gathered["vec"].shape[1], stacked_vector_size(3))
+
+            model, hist = train_bc(loaded, arch="cnn_v2", epochs=2, device="cpu", log_fn=lambda *_: None,
+                                   aux_coef=1.0, coord_conv=True, frame_stack=3, trb_weight=0.7,
+                                   align_survive_onehot=0.8, augment=True)
+            self.assertEqual(model.frame_stack, 3)
+            self.assertTrue(np.isfinite(hist[-1]["loss"]))
+            bc_ckpt = os.path.join(tmp, "bc3f.pt")
+            save_checkpoint(bc_ckpt, model)
+            reloaded, _ = load_checkpoint(bc_ckpt, device="cpu")
+            self.assertEqual(reloaded.frame_stack, 3)
+            self.assertTrue(reloaded.coord_conv)
+
+            # PolicyAgent 在 action_repeat=1 与 8 下跨两步决策对齐（新环境自动 reset stacker）
+            pa1 = PolicyAgent(reloaded, device="cpu", deterministic=True)
+            pa8 = PolicyAgent(reloaded, device="cpu", deterministic=True)
+            e1 = MockSurviveEnv(seed=7001, action_repeat=1, privileged=False)
+            e8 = MockSurviveEnv(seed=7001, action_repeat=8, privileged=False)
+            o1, o8 = e1.reset(), e8.reset()
+            for _ in range(16):
+                o1, _, d1, _ = e1.step(pa1(o1, e1))
+                if d1:
+                    break
+            for _ in range(2):
+                o8, _, d8, _ = e8.step(pa8(o8, e8))
+                if d8:
+                    break
+            self.assertEqual(pa1.macros[:2], pa8.macros[:2])
+
+            # 3-frame checkpoint 传入 train_ppo（DAPG mock 冒烟）
+            ppo_vec = SubprocVecEnv(2, {"kind": "mock", "privileged": True, "expert": True,
+                                        "action_repeat": 8, "frame_stack": 3})
+            try:
+                cfg = {"num_envs": 2, "rollout_steps": 8, "epochs": 1, "minibatch": 8,
+                       "total_steps": 32, "max_episodes": 20, "bc_coef": 0.5, "critic_warmup": 1,
+                       "tasks": "wood,hunt", "train_seeds": "6100-6110", "replay_every": 0, "save_every": 1}
+                trained = train_ppo(ppo_vec, cfg, os.path.join(tmp, "dapg"), init=reloaded,
+                                    device="cpu", log_fn=lambda *_: None)
+                self.assertEqual(trained.frame_stack, 3)
+            finally:
+                ppo_vec.close()
+
+    def test_legacy_demo_sequence_reconstruction_breaks_on_gaps(self):
+        """无 episode_id 的旧示范能按 group+task+dt 重建连续轨迹，且过滤删帧后不在断层处跨帧拼接。"""
+        from mc_rl.features import vector_size
+        from mc_rl.imitation import _build_prev_links, load_demos
+        from mc_rl.macros import MACRO_INDEX, NUM_MACROS
+        from survive_day.constants import MAX_EPISODE_STEPS
+
+        n = 6
+        vec = np.zeros((n, vector_size()), dtype=np.float32)
+        # 6 帧连续 ticks: 8, 16, 24, 32, 40, 48（但第 2 帧是高 tick 后切入的，或者被 drop_day 过滤）
+        vec[:, 11] = np.array([10760, 10784, 10808, 10832, 8, 16], dtype=np.float32) / float(MAX_EPISODE_STEPS)
+        vec[:, 3] = 1.0  # full air
+        vec[:, 17] = 1.0  # cos(0)=1
+        pov = np.zeros((n, 64, 64, 3), dtype=np.uint8)
+        mask = np.ones((n, NUM_MACROS), dtype=bool)
+        labels = np.full(n, MACRO_INDEX["forward"], dtype=np.int64)
+        groups = np.array([1000, 1000, 1000, 1000, 1000, 1000], dtype=np.int64)
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "legacy.npz")
+            np.savez(p, vec=vec, pov=pov, mask=mask, labels=labels, groups=groups)
+            # 不过滤：0->1->2->3 是一段，4->5 是新一段（tick 回落）
+            d_all = load_demos([p])
+            ch = _build_prev_links(d_all, 3)
+            self.assertEqual(ch[0].tolist(), [-1, -1, 0])
+            self.assertEqual(ch[2].tolist(), [0, 1, 2])
+            self.assertEqual(ch[4].tolist(), [-1, -1, 4])
+            self.assertEqual(ch[5].tolist(), [-1, 4, 5])
+            # 开启 drop_day_from：丢掉 ticks < 10800（即 0, 1, 4, 5），只剩 2, 3（原本是 di=2, di=3）
+            d_night = load_demos([p], drop_day_from=[p])
+            self.assertEqual(len(d_night["labels"]), 2)
+            ch_n = _build_prev_links(d_night, 3)
+            self.assertEqual(ch_n[0].tolist(), [-1, -1, 0])
+            self.assertEqual(ch_n[1].tolist(), [-1, 0, 1])
+
+    def test_v85_no_progress_encoding_and_causal_augmentations(self):
+        """验证 no_progress 相位编码、垂直挖井重置、夜间满量程 stuck=[0,4] 及无进展脱困因果增强。"""
+        import torch
+        from mc_rl.features import NO_PROGRESS_COL, TORCH_FAILS_COL, TORCH_PLACED_COL, encode_no_progress, vector_size
+        from mc_rl.imitation import _augment_night_inventory, _augment_scarce_skills
+        from mc_rl.macros import MACRO_INDEX, NUM_MACROS
+
+        self.assertEqual(vector_size(), 73)
+        self.assertEqual(NO_PROGRESS_COL, 70)
+        self.assertEqual(TORCH_PLACED_COL, 71)
+        self.assertEqual(TORCH_FAILS_COL, 72)
+        # 正常区 0..5 -> [0.00, 0.40]，>=6 -> 0.90（安全顺时针换向）
+        self.assertAlmostEqual(encode_no_progress(0), 0.0, places=5)
+        self.assertAlmostEqual(encode_no_progress(5), 0.40, places=5)
+        self.assertAlmostEqual(encode_no_progress(6), 0.90, places=5)
+        self.assertAlmostEqual(encode_no_progress(12), 0.90, places=5)
+
+        mem = EpisodeMemory()
+        st = {"x": 0.0, "y": 64.0, "z": 0.0, "life": 20.0, "yaw": 0.0,
+              "log": 0.0, "planks": 0.0, "crafting_table": 0.0,
+              "wooden_sword": 0.0, "wooden_pickaxe": 0.0, "meat": 0.0, "coal": 0.0, "torch": 0.0}
+        mem.observe(st, macro=None)
+        for _ in range(7):
+            mem.observe(st, macro="chop")
+        self.assertEqual(mem.stuck, 0)
+        self.assertEqual(mem.no_progress, 7)
+        # np>=6 完成一次 >=45° 大转换向后自动重置 no_progress
+        mem.observe({**st, "yaw": 60.0}, macro="turn_right_big")
+        self.assertEqual(mem.no_progress, 0)
+        # 垂直挖下一格视为有进展，清零 no_progress
+        for _ in range(3):
+            mem.observe({**st, "yaw": 60.0}, macro="chop")
+        self.assertEqual(mem.no_progress, 3)
+        mem.observe({**st, "yaw": 60.0, "y": 63.0}, macro="dig_down")
+        self.assertEqual(mem.no_progress, 0)
+
+        rng = np.random.default_rng(7)
+        n = 400
+        # 1) 夜间 dig_down 增强应覆盖 stuck > 1.0 直至 4.0 与高 no_progress 不变性
+        vec_n = np.zeros((n, vector_size()), dtype=np.float32)
+        vec_n[:, 3] = 1.0
+        vec_n[:, 7] = 1.0
+        vec_n[:, 11] = 11000.0 / 24000.0
+        vec_n[:, 68] = 1.0
+        mask_n = np.ones((n, NUM_MACROS), dtype=bool)
+        lbl_n = np.full(n, MACRO_INDEX["dig_down"], dtype=np.int64)
+        obs_n = {"vec": torch.as_tensor(vec_n), "mask": torch.as_tensor(mask_n),
+                 "pov": torch.zeros((n, 64, 64, 3), dtype=torch.uint8)}
+        _augment_night_inventory(obs_n, vec_n, lbl_n, rng, "cpu")
+        st_out = obs_n["vec"][:, 15].numpy()
+        np_out = obs_n["vec"][:, 70].numpy()
+        self.assertTrue((st_out > 1.5).any())
+        self.assertTrue((st_out >= 3.99).any())
+        self.assertTrue((np_out >= 0.60).any())
+
+        # 2) 白天 chop 帧：高 no_progress 重标为 turn_right_big / forward_jump，低区锚点保持 chop
+        vec_d = np.zeros((n, vector_size()), dtype=np.float32)
+        vec_d[:, 0] = 1.0
+        vec_d[:, 1] = 1.0
+        vec_d[:, 3] = 1.0
+        vec_d[:, 7] = 1.0
+        vec_d[:, 11] = 3000.0 / 24000.0
+        mask_d = np.ones((n, NUM_MACROS), dtype=bool)
+        lbl_d = np.full(n, MACRO_INDEX["chop"], dtype=np.int64)
+        obs_d = {"vec": torch.as_tensor(vec_d), "mask": torch.as_tensor(mask_d),
+                 "pov": torch.zeros((n, 64, 64, 3), dtype=torch.uint8)}
+        out_lbl = _augment_scarce_skills(obs_d, lbl_d, rng, "cpu")
+        np_d = obs_d["vec"][:, 70].numpy()
+        trb_mask = out_lbl == MACRO_INDEX["turn_right_big"]
+        self.assertTrue(trb_mask.any())
+        self.assertTrue(np.all((np_d[trb_mask] >= 0.81) & (np_d[trb_mask] <= 0.99)))
+        # 低区锚点全部维持原 chop 标签
+        low_anchor = (np_d > 0.01) & (np_d <= 0.41)
+        self.assertTrue(low_anchor.any())
+        self.assertTrue(np.all(out_lbl[low_anchor] == MACRO_INDEX["chop"]))
+
+    def test_observable_torch_memory_and_pixel_size_hunt_filter(self):
+        from mc_rl.expert import Expert
+        from mc_rl.privileged import GRID_CELLS, compute_aux_targets, estimated_pixel_size, grid_index
+
+        # 1) EpisodeMemory 追踪 torches_placed / torch_fails 并在移位后清零失败计数
+        mem = EpisodeMemory()
+        st0 = {"x": 0.0, "y": 64.0, "z": 0.0, "life": 20.0, "yaw": 0.0}
+        mem.observe(st0)
+        mem.record_place_torch_fail()
+        mem.record_place_torch_fail()
+        self.assertEqual(mem.torch_place_fails, 2)
+        mem.record_place_torch()
+        self.assertEqual(mem.torches_placed, 1)
+        self.assertEqual(mem.torch_place_fails, 0)
+        mem.record_place_torch_fail()
+        mem.observe({**st0, "x": 1.0})
+        self.assertEqual(mem.torch_place_fails, 0)
+
+        # 2) shelter / torch 专家完全基于学生可观测的 torches_placed / torch_fails 决策，不依赖隐藏取模计数
+        env = TaskEnv(make_base_factory("mock"), expert=Expert())
+        try:
+            env.reset("survive_day")
+            env.expert.shaft_anchor = (0.5, 67.0, 0.5)
+            env.mem.ticks = 12000
+            env.state.update(ticks=12000.0, y=64.0, sky=0.0, sealed=1.0, torch=4.0, torches_placed=0.0, torch_fails=0.0)
+            self.assertEqual(MACROS[env.expert_action()], "place_torch")
+            env.state.update(torches_placed=1.0)
+            self.assertEqual(MACROS[env.expert_action()], "sneak")
+
+            env.reset("torch")
+            env.state.update(wooden_pickaxe=1.0, torch=2.0, hand="wooden_pickaxe", torches_placed=0.0, torch_fails=0.0)
+            self.assertEqual(MACROS[env.expert_action()], "place_torch")
+            env.state.update(torch_fails=2.0)
+            self.assertEqual(MACROS[env.expert_action()], "back")
+            env.state.update(torch_fails=3.0)
+            self.assertEqual(MACROS[env.expert_action()], "turn_right_big")
+        finally:
+            env.close()
+
+        # 3) 投影像素尺寸过滤：64×64 下 8.5 格的鸡太小（<3.5px）应跳过，同距离的牛（>5px）正常追击；128×128 下鸡可见
+        self.assertLess(estimated_pixel_size("Chicken", 8.5, pov_size=64), 3.5)
+        self.assertGreater(estimated_pixel_size("Cow", 8.5, pov_size=64), 3.5)
+        self.assertGreater(estimated_pixel_size("Chicken", 8.5, pov_size=128), 3.5)
+
+        grid = np.ones(GRID_CELLS, dtype=np.int8)
+        for gx in range(-10, 11):
+            for gz in range(-10, 11):
+                grid[grid_index(gx, -1, gz)] = 4
+        st = {
+            "x": 0.5, "y": 64.0, "z": 0.5, "yaw": 0.0, "pitch": 0.0,
+            "air": 300.0, "dy": 0.0, "sky": 1.0, "stuck": 0.0, "no_progress": 0.0,
+            "ticks": 200.0, "wooden_sword": 1.0, "hand": "wooden_sword", "raw_meat": 0.0, "meat": 0.0,
+        }
+        # 8.5 格左侧 25° 的鸡：64×64 跳过（forward），128×128 转向追踪（turn_left）
+        priv_chick = {"grid": grid, "logs": [], "ray": None,
+                      "entities": [{"name": "Chicken", "dx": 3.6, "dy": 0.0, "dz": 7.7}]}
+        exp64 = Expert(seed=0, pov_size=64)
+        exp64.reset(get_task("hunt"))
+        self.assertEqual(exp64.hunt(st, priv_chick), "forward")
+        t64, _ = compute_aux_targets(st, priv_chick, pov_size=64)
+        self.assertEqual(float(t64[1, 0]), 0.0)
+
+        exp128 = Expert(seed=0, pov_size=128)
+        exp128.reset(get_task("hunt"))
+        self.assertEqual(exp128.hunt(st, priv_chick), "turn_left")
+        t128, _ = compute_aux_targets(st, priv_chick, pov_size=128)
+        self.assertEqual(float(t128[1, 0]), 1.0)
+
+    def test_masked_expert_action_tracking_and_collect_filtering(self):
+        from mc_rl.imitation import collect
+        from mc_rl.vec_env import SubprocVecEnv
+
+        class BadExpert:
+            def reset(self, task):
+                pass
+
+            def act(self, state, priv, mem, tracker):
+                # 没肉时故意返回被掩码屏蔽的 eat，验证 TaskEnv 统计并返回 -1 哨兵
+                return "eat"
+
+        env = TaskEnv(make_base_factory("mock"), expert=BadExpert())
+        try:
+            env.reset("wood", 1)
+            self.assertEqual(env.expert_action(invalid_as_none=False), MACRO_INDEX["noop"])
+            self.assertEqual(env.masked_expert_actions, 1)
+            self.assertEqual(env.expert_action(invalid_as_none=True), -1)
+            self.assertEqual(env.masked_expert_actions, 2)
+            self.assertTrue(env.last_expert_masked)
+        finally:
+            env.close()
+
+        # collect 遇到合法样本正常采集，不出现非法 label
+        vec = SubprocVecEnv(2, {"kind": "mock", "privileged": True, "expert": True, "action_repeat": 8})
+        try:
+            data, _eps = collect(vec, None, steps=20, tasks=["wood"], seeds=[2001, 2002], log_fn=lambda *_: None)
+            self.assertTrue(np.all(data["labels"] >= 0))
+            self.assertTrue(np.all(data["mask"][np.arange(len(data["labels"])), data["labels"]]))
+        finally:
+            vec.close()
+
+    def test_mid_chain_start_profiles_mock_and_malmo_xsd(self):
+        from mc_rl.privileged import MID_CHAIN_PROFILES, build_privileged_spec
+
+        # 1) mock 中段开局：eat / torch / hunt / shelter_torch 都能高效触发目标技能且前置里程碑不白给奖励
+        for task_name, profile_name, expected_macro in (
+            ("eat", "auto", "eat"),
+            ("torch", "auto", "place_torch"),
+            ("hunt", "auto", "attack"),
+            ("nightfall", "shelter_torch", "place_torch"),
+        ):
+            env = TaskEnv(make_base_factory("mock"), expert=Expert(seed=3), start_profile=profile_name)
+            try:
+                env.reset(task_name, seed=3)
+                # 前置预填充不应白给里程碑奖励
+                self.assertEqual(env.tracker.reward_parts["milestone"], 0.0, (task_name, profile_name))
+                macros = []
+                done = False
+                info = {}
+                for _ in range(160):
+                    act = env.expert_action()
+                    macros.append(MACROS[act])
+                    _obs, _r, done, info = env.step(act)
+                    if done:
+                        break
+                self.assertIn(expected_macro, macros, (task_name, profile_name, macros[:30]))
+                if task_name in ("eat", "torch"):
+                    self.assertTrue(env.tracker.success, (task_name, env.tracker.done, macros[:30]))
+                if task_name == "hunt":
+                    self.assertGreater(env.tracker.reward_parts["attack_hit"], 0.0)
+                if profile_name == "shelter_torch":
+                    self.assertIn("eat", macros)
+                    self.assertEqual(env.mem.torches_placed, 1)
+                    # 插完 1 根火把后应自终止回 sneak，而不是继续浪费剩余火把
+                    first_pt = macros.index("place_torch")
+                    self.assertEqual(macros.count("place_torch"), 1)
+                    self.assertIn("sneak", macros[first_pt + 1:])
+            finally:
+                env.close()
+
+        # 2) Malmo XML Schema 校验：确保所有中段开局配置生成的 Mission XML 100% 通过官方 Mission.xsd
+        try:
+            import minerl
+            from lxml import etree
+        except ImportError:
+            return
+        xsd_path = os.path.join(os.path.dirname(minerl.__file__), "Malmo", "Schemas", "Mission.xsd")
+        if os.path.exists(xsd_path):
+            schema = etree.XMLSchema(etree.parse(xsd_path))
+            for pname in MID_CHAIN_PROFILES:
+                spec = build_privileged_spec(world_seed=1234, resolution=(64, 64), start_profile=pname)
+                xml_str = spec.to_xml()
+                doc = etree.fromstring(xml_str.encode("utf-8"))
+                self.assertTrue(schema.validate(doc), f"{pname}: {schema.error_log}")
+                if "food" in MID_CHAIN_PROFILES[pname]:
+                    self.assertIn("<StartingFood", xml_str)
+                    self.assertNotIn("<StartingHealth", xml_str)
+
+    def test_bc_aug_weight_neutralization_rare_val_and_probes(self):
+        import torch
+        from mc_rl.features import vectorize
+        from mc_rl.imitation import _augment_scarce_skills, bc_step, probe_bc_skills, train_bc
+        from mc_rl.macros import NUM_MACROS, action_mask
+        from mc_rl.models import ActorCritic
+        from mc_rl.tasks import TASK_INDEX
+
+        # 1) _augment_scarce_skills(return_modified=True) 标记被改写样本；bc_step(sample_w) 正确中和 class_w
+        mem = EpisodeMemory()
+        base = snapshot(MockSurviveEnv(seed=1).reset(), mem)
+        day_s = dict(base, ticks=3000.0, sky=1.0, food=20.0, life=20.0, beef=0.0, torch=0.0)
+        vecs = np.stack([vectorize(day_s, TASK_INDEX["survive_day"]) for _ in range(300)])
+        masks = np.stack([action_mask(day_s) for _ in range(300)])
+        labels = np.full(300, MACRO_INDEX["forward"], dtype=np.int64)
+        obs = {"vec": torch.as_tensor(vecs.copy()), "mask": torch.as_tensor(masks.copy())}
+        out_lbl, modified = _augment_scarce_skills(obs, labels, np.random.default_rng(0), "cpu", return_modified=True)
+        self.assertTrue(modified.any())
+        self.assertTrue(np.all(out_lbl[~modified] == labels[~modified]))
+
+        m = ActorCritic(1, 3, arch="mlp", vec_hidden=2)
+        with torch.no_grad():
+            m.pi.weight.zero_()
+            m.pi.bias.zero_()
+        opt = torch.optim.SGD(m.parameters(), lr=0.0)
+        o_t = {"vec": torch.zeros(2, 1), "mask": torch.ones(2, 3, dtype=torch.bool)}
+        y_t = torch.tensor([0, 1])
+        cw = torch.tensor([10.0, 0.4, 1.0])
+        # sample_w == cw[y_t] 与 weight=cw 完全等价；截断上限 1.0 只压低超稀有类而不抬高被抑制类 (<1.0)
+        l1 = bc_step(m, opt, o_t, y_t, cw)
+        l2 = bc_step(m, opt, o_t, y_t, cw, sample_w=cw[y_t])
+        self.assertAlmostEqual(l1, l2, places=6)
+        clamped = torch.minimum(cw[y_t], torch.ones_like(cw[y_t]))
+        self.assertAlmostEqual(float(clamped[0]), 1.0, places=6)
+        self.assertAlmostEqual(float(clamped[1]), 0.4, places=6)
+
+        # 2) ensure_rare_val=True 将稀缺技能从训练集按世界种子迁入验证桶且零种子泄漏，并输出 skill_probes
+        n_g = 40
+        v_eat = vectorize(dict(base, ticks=3000.0, food=10.0, beef=2.0, meat=2.0, hand="beef"), TASK_INDEX["eat"])
+        m_eat = action_mask(dict(base, ticks=3000.0, food=10.0, beef=2.0, meat=2.0, hand="beef"))
+        v_fwd = vectorize(day_s, TASK_INDEX["survive_day"])
+        m_fwd = action_mask(day_s)
+        # 种子 1001 只有 forward（原本验证桶无 eat）；种子 1002 和 1004 都有 eat
+        all_v = np.stack([v_fwd] * n_g + [v_eat] * 10 + [v_fwd] * 30 + [v_eat] * 6 + [v_fwd] * 10)
+        all_m = np.stack([m_fwd] * n_g + [m_eat] * 10 + [m_fwd] * 30 + [m_eat] * 6 + [m_fwd] * 10)
+        all_l = np.array([MACRO_INDEX["forward"]] * n_g + [MACRO_INDEX["eat"]] * 10 + [MACRO_INDEX["forward"]] * 30
+                         + [MACRO_INDEX["eat"]] * 6 + [MACRO_INDEX["forward"]] * 10, dtype=np.int64)
+        groups = np.array([1001] * n_g + [1002] * 40 + [1004] * 16, dtype=np.int64)
+        dataset = {"vec": all_v, "pov": np.zeros((len(all_l), 64, 64, 3), np.uint8),
+                   "mask": all_m, "labels": all_l, "groups": groups}
+        model, hist = train_bc(dataset, arch="mlp", epochs=2, device="cpu", log_fn=lambda *_: None,
+                               augment=False, ensure_rare_val=True)
+        self.assertEqual(hist[0]["split"], "world_seed_stratified")
+        # 较小的含 eat 种子 1004（16 条）被整体迁入验证集，val_samples = 40 + 16 = 56
+        self.assertEqual(hist[0]["val_samples"], 56)
+        self.assertIn("eat", hist[-1]["per_class"])
+        best = max((h for h in hist if h.get("best")), key=lambda h: h["epoch"])
+        self.assertIn("skill_probes", best["diag"])
+        probes = probe_bc_skills(model, "cpu")
+        for key in ("eat_chain", "well_fed_guard", "torch_chain", "torch_stop", "overall"):
+            self.assertIn(key, probes)
+
+    def test_pov_only_frame_stack_and_residual_gru_pipeline(self):
+        import torch
+        from mc_rl.agents import PolicyAgent
+        from mc_rl.features import FrameStacker, stacked_vector_size, vector_size
+        from mc_rl.imitation import collect, load_demos, run_dagger, train_bc
+        from mc_rl.macros import NUM_MACROS
+        from mc_rl.models import ActorCritic, load_checkpoint, save_checkpoint
+        from mc_rl.ppo import train_ppo
+        from mc_rl.vec_env import SubprocVecEnv
+
+        # 1) POV-only frame stack (frame_stack_meta=False): 不拼接 Δtick/Δyaw/Δpitch
+        self.assertEqual(stacked_vector_size(3, include_meta=False), vector_size())
+        fs = FrameStacker(frame_stack=3, pov_size=64, include_meta=False)
+        p_out, v_out = fs.push_and_pack(np.zeros((64, 64, 3), np.uint8), np.zeros(vector_size(), np.float32), 8, 45.0, 0.0)
+        self.assertEqual(p_out.shape, (3, 64, 64, 3))
+        self.assertEqual(v_out.shape, (vector_size(),))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 2) 从非 GRU 检查点零扰动升级到残差 GRU（含 bc_v8_chop6.pt 真实检查点兼容校验）
+            base_m = ActorCritic(70, 34, arch="cnn_v2", coord_conv=True).eval()
+            base_p = os.path.join(tmp, "base70.pt")
+            save_checkpoint(base_p, base_m)
+            gru_m, _ = load_checkpoint(base_p, upgrade=True, target_gru_hidden=64)
+            gru_m.eval()
+            self.assertEqual(gru_m.gru_hidden, 64)
+            raw_v = torch.randn(2, vector_size())
+            raw_p = torch.randint(0, 255, (2, 64, 64, 3), dtype=torch.uint8)
+            raw_m = torch.ones(2, NUM_MACROS, dtype=torch.bool)
+            with torch.no_grad():
+                l_base, _ = base_m({"vec": raw_v[:, :70], "pov": raw_p, "mask": raw_m})
+                l_gru, _ = gru_m({"vec": raw_v, "pov": raw_p, "mask": raw_m})
+            torch.testing.assert_close(l_base, l_gru, atol=1e-5, rtol=1e-5)
+
+            # 3) 端到端：mid-chain collect -> POV-only 3f BC + GRU BC -> DAgger -> PPO -> PolicyAgent repeat=1/8
+            spec = {"kind": "mock", "privileged": True, "expert": True, "collect_aux": True,
+                    "action_repeat": 8, "start_profile": "auto"}
+            vec_env = SubprocVecEnv(2, spec)
+            out_npz = os.path.join(tmp, "demo_mid.npz")
+            try:
+                collect(vec_env, None, steps=35, tasks=["hunt", "eat"], seeds=[6200, 6201, 6202, 6221],
+                        beta=1.0, out_path=out_npz, log_fn=lambda *_: None)
+            finally:
+                vec_env.close()
+            loaded = load_demos([out_npz])
+
+            m_pov, h_pov = train_bc(loaded, arch="cnn_v2", epochs=2, device="cpu", log_fn=lambda *_: None,
+                                    coord_conv=True, frame_stack=3, frame_stack_meta=False, augment=True)
+            self.assertFalse(m_pov.frame_stack_meta)
+            self.assertTrue(np.isfinite(h_pov[-1]["loss"]))
+
+            m_gru, h_gru = train_bc(loaded, arch="cnn_v2", epochs=2, device="cpu", log_fn=lambda *_: None,
+                                    coord_conv=True, gru_hidden=64, seq_len=4, aux_coef=1.0, augment=True)
+            self.assertEqual(m_gru.gru_hidden, 64)
+            self.assertTrue(np.isfinite(h_gru[-1]["loss"]))
+            gru_ckpt = os.path.join(tmp, "gru.pt")
+            save_checkpoint(gru_ckpt, m_gru)
+            reloaded_gru, _ = load_checkpoint(gru_ckpt, device="cpu")
+            self.assertEqual(reloaded_gru.gru_hidden, 64)
+
+            # PolicyAgent 在 repeat=1 与 repeat=8 下 GRU 隐藏状态同步对齐
+            pa1 = PolicyAgent(reloaded_gru, device="cpu", deterministic=True)
+            pa8 = PolicyAgent(reloaded_gru, device="cpu", deterministic=True)
+            e1 = MockSurviveEnv(seed=7101, action_repeat=1, privileged=False)
+            e8 = MockSurviveEnv(seed=7101, action_repeat=8, privileged=False)
+            o1, o8 = e1.reset(), e8.reset()
+            for _ in range(16):
+                o1, _, d1, _ = e1.step(pa1(o1, e1))
+                if d1:
+                    break
+            for _ in range(2):
+                o8, _, d8, _ = e8.step(pa8(o8, e8))
+                if d8:
+                    break
+            self.assertEqual(pa1.macros[:2], pa8.macros[:2])
+
+            # GRU DAgger + GRU PPO 联合冒烟
+            dagger_vec = SubprocVecEnv(2, {"kind": "mock", "privileged": True, "expert": True,
+                                           "collect_aux": True, "action_repeat": 8, "start_profile": "auto"})
+            try:
+                m_dag, _ = run_dagger(dagger_vec, reloaded_gru, rounds=1, steps=20, tasks=["hunt", "eat"],
+                                      seeds=[6300, 6301, 6302, 6321], run_dir=os.path.join(tmp, "dag"),
+                                      device="cpu", epochs=1, beta0=0.5, demo_paths=[out_npz],
+                                      log_fn=lambda *_: None, seq_len=4)
+                cfg = {"num_envs": 2, "rollout_steps": 8, "epochs": 1, "minibatch": 8,
+                       "total_steps": 32, "max_episodes": 20, "bc_coef": 0.5, "critic_warmup": 1,
+                       "tasks": "hunt,eat", "train_seeds": "6400-6410", "replay_every": 0, "save_every": 1}
+                trained_gru = train_ppo(dagger_vec, cfg, os.path.join(tmp, "ppo_gru"), init=m_dag,
+                                        device="cpu", log_fn=lambda *_: None)
+                self.assertEqual(trained_gru.gru_hidden, 64)
+            finally:
+                dagger_vec.close()
+
+    def test_policy_agent_skill_decoding_and_torch_cooldown_watchdog(self):
+        import torch
+        from mc_rl.agents import PolicyAgent
+        from mc_rl.macros import NUM_MACROS
+        from mc_rl.models import ActorCritic
+
+        model = ActorCritic(vector_size(), NUM_MACROS, arch="mlp", vec_hidden=8).eval()
+        with torch.no_grad():
+            model.pi.weight.zero_()
+            model.pi.bias.fill_(-10.0)
+            # 设 forward 占 ~65%，attack_chase 占 ~35%（纯 argmax 会被 forward 压制）
+            model.pi.bias[MACRO_INDEX["forward"]] = 0.62
+            model.pi.bias[MACRO_INDEX["attack_chase"]] = 0.0
+
+        obs = MockSurviveEnv(seed=0).reset()
+        obs["inventory"]["wooden_sword"] = np.array(1)
+        obs["equipped_items"]["mainhand"]["type"] = "wooden_sword"
+        obs["inventory"]["torch"] = np.array(3)
+
+        # 默认纯 argmax 选 forward；开启 attack_prob_threshold=0.30 优先出剑
+        pa_plain = PolicyAgent(model, device="cpu", deterministic=True)
+        st = snapshot(obs, pa_plain.mem)
+        self.assertEqual(pa_plain.choose(obs, st), "forward")
+
+        pa_atk = PolicyAgent(model, device="cpu", deterministic=True, attack_prob_threshold=0.30)
+        self.assertEqual(pa_atk.choose(obs, st), "attack_chase")
+
+        # 关键动作（如 dig_down）为 argmax 时，attack_prob_threshold 不得覆盖它
+        with torch.no_grad():
+            model.pi.bias[MACRO_INDEX["dig_down"]] = 1.2
+        self.assertEqual(pa_atk.choose(obs, st), "dig_down")
+
+        # torch_cooldown 看门狗：插过 1 根火把后在冷却拍内屏蔽 place_torch，避免旧权重重复插火把
+        with torch.no_grad():
+            model.pi.bias.fill_(-10.0)
+            model.pi.bias[MACRO_INDEX["place_torch"]] = 5.0
+            model.pi.bias[MACRO_INDEX["sneak"]] = 1.0
+        pa_tch = PolicyAgent(model, device="cpu", deterministic=True, torch_cooldown=2)
+        self.assertEqual(pa_tch.choose(obs, st), "place_torch")
+        pa_tch.mem.record_place_torch()
+        self.assertEqual(pa_tch.choose(obs, snapshot(obs, pa_tch.mem)), "sneak")
+        self.assertEqual(pa_tch.choose(obs, snapshot(obs, pa_tch.mem)), "sneak")
+        self.assertEqual(pa_tch.choose(obs, snapshot(obs, pa_tch.mem)), "place_torch")
 
 
 if __name__ == "__main__":

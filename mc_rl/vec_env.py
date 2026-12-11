@@ -38,13 +38,21 @@ def _worker(remote, index, spec):
         **spec.get("mock_kwargs", {}),
     )
     expert_kwargs = dict(spec.get("expert_kwargs") or {})
+    expert_kwargs.setdefault("pov_size", pov_size)
     expert = Expert(seed=1000 + index, **expert_kwargs) if spec.get("expert", True) else None
     env = TaskEnv(factory, action_repeat=spec.get("action_repeat", 8),
                   record=False, expert=expert, record_every=spec.get("record_every", 2),
-                  pov_size=pov_size)
+                  pov_size=pov_size, frame_stack=spec.get("frame_stack", 1),
+                  frame_stack_meta=spec.get("frame_stack_meta", True),
+                  start_profile=spec.get("start_profile"))
+    collect_aux = bool(spec.get("collect_aux", False))
     record_next = False
     current = None
     last_obs = None  # 最近一次正常的观测：Minecraft 崩溃时当作截断，用它自举价值
+
+    def _aux_payload():
+        aux_t, aux_v = env.aux_targets()
+        return {"aux_target": aux_t, "aux_valid": aux_v, "meta": env.step_meta()}
 
     def safe_reset(task, seed):
         nonlocal current
@@ -69,7 +77,11 @@ def _worker(remote, index, spec):
             task, seed, record_next = data
             obs = safe_reset(task, seed)
             last_obs = obs
-            remote.send((obs, env.expert_action()))
+            exp_act = env.expert_action(invalid_as_none=True)
+            if collect_aux:
+                remote.send((obs, exp_act, _aux_payload()))
+            else:
+                remote.send((obs, exp_act))
         elif cmd == "step":
             action, next_task, next_seed, next_record = data
             try:
@@ -92,7 +104,9 @@ def _worker(remote, index, spec):
                 obs = safe_reset(next_task, next_seed)
 
             last_obs = obs
-            remote.send((obs, float(reward), bool(done), info, env.expert_action()))
+            if collect_aux:
+                info["next_aux"] = _aux_payload()
+            remote.send((obs, float(reward), bool(done), info, env.expert_action(invalid_as_none=True)))
         elif cmd == "close":
             env.close()
             remote.close()
@@ -106,6 +120,7 @@ class SubprocVecEnv:
         ctx = mp.get_context("spawn")
         self.num_envs = num_envs
         self.remotes, self.processes = [], []
+        self.last_aux = None
         for index in range(num_envs):
             parent, child = ctx.Pipe()
             proc = ctx.Process(target=_worker, args=(child, index, spec), daemon=True)
@@ -121,6 +136,10 @@ class SubprocVecEnv:
         for remote, task, seed, rec in zip(self.remotes, tasks, seeds, records):
             remote.send(("reset", (task, seed, rec)))
         results = [remote.recv() for remote in self.remotes]
+        if results and len(results[0]) >= 3:
+            self.last_aux = [r[2] for r in results]
+        else:
+            self.last_aux = None
         return [r[0] for r in results], np.array([r[1] for r in results])
 
     def step(self, actions, next_tasks, next_seeds, next_records):
