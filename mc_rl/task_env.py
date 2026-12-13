@@ -78,7 +78,7 @@ class TaskEnv:
         self.state = snapshot(raw, self.mem)
         self.priv = extract(raw)
         self.tracker = TaskTracker(self.task)
-        self.tracker.start(self.state, self.mem, preseed=bool(profile), privileged=self.priv)
+        self.tracker.start(self.state, self.mem)
         self.history.clear()
         self.history.append(self.state)
         self.episode_return = 0.0

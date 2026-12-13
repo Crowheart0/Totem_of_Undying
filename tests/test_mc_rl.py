@@ -1542,7 +1542,7 @@ class LearningTest(unittest.TestCase):
     def test_mid_chain_start_profiles_mock_and_malmo_xsd(self):
         from mc_rl.privileged import MID_CHAIN_PROFILES, build_privileged_spec
 
-        # 1) mock 中段开局：eat / torch / hunt / shelter_torch 都能高效触发目标技能且前置里程碑不白给奖励
+        # 1) mock 中段开局：开局物品用于练习目标动作，里程碑由官方规则结算。
         for task_name, profile_name, expected_macro in (
             ("eat", "auto", "eat"),
             ("torch", "auto", "place_torch"),
@@ -1552,8 +1552,7 @@ class LearningTest(unittest.TestCase):
             env = TaskEnv(make_base_factory("mock"), expert=Expert(seed=3), start_profile=profile_name)
             try:
                 env.reset(task_name, seed=3)
-                # 前置预填充不应白给里程碑奖励
-                self.assertEqual(env.tracker.reward_parts["milestone"], 0.0, (task_name, profile_name))
+                self.assertFalse(env.tracker.done, (task_name, profile_name))
                 macros = []
                 done = False
                 info = {}
@@ -1564,10 +1563,12 @@ class LearningTest(unittest.TestCase):
                     if done:
                         break
                 self.assertIn(expected_macro, macros, (task_name, profile_name, macros[:30]))
-                if task_name in ("eat", "torch"):
-                    self.assertTrue(env.tracker.success, (task_name, env.tracker.done, macros[:30]))
+                if task_name == "eat":
+                    self.assertGreater(env.tracker.events["ate"], 0)
+                if task_name == "torch":
+                    self.assertGreater(env.tracker.events["torch_placed"], 0)
                 if task_name == "hunt":
-                    self.assertGreater(env.tracker.reward_parts["attack_hit"], 0.0)
+                    self.assertNotIn("attack_hit", env.tracker.reward_parts)
                 if profile_name == "shelter_torch":
                     self.assertIn("eat", macros)
                     self.assertEqual(env.mem.torches_placed, 1)
