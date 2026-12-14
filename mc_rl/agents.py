@@ -8,14 +8,21 @@
 
 import numpy as np
 
-from mc_rl.features import EpisodeMemory, pov_array, snapshot, vectorize
-from mc_rl.macros import MACROS, action_mask, expand
+from mc_rl.features import EpisodeMemory, FrameStacker, pov_array, snapshot, vectorize
+from mc_rl.macros import ATTACK_CHASE_STYLES, MACRO_INDEX, MACROS, action_mask, emit_steps, expand
 from mc_rl.task_env import merge_action
 from mc_rl.tasks import TASK_INDEX, TASKS
 
 
 TRAIN_REPEAT = 8  # 训练时的动作重复；评测环境的 action_repeat 不同时在这里补齐
-HIGH_LEVEL = ("craft", "equip", "place", "nearbyCraft", "nearbySmelt")
+MOVEMENT_MACRO_IDS = frozenset(MACRO_INDEX[name] for name in (
+    "forward", "forward_jump", "back", "turn_left", "turn_right",
+    "turn_left_big", "turn_right_big", "look_up", "look_down", "look_level",
+))
+CRITICAL_SKILL_IDS = frozenset(MACRO_INDEX[name] for name in (
+    "dig_down", "seal_above", "craft_planks", "craft_stick", "craft_table",
+    "place_table", "craft_pickaxe", "craft_sword", "equip_sword", "equip_pickaxe",
+))
 
 
 class MacroAgent:
@@ -26,7 +33,12 @@ class MacroAgent:
       （合成/装备/放置只在第一刻发），所以 action_repeat=1 和 8 下行为一致。
     """
 
-    def __init__(self, task="survive_day", action_repeat=TRAIN_REPEAT, pov_size=64):
+    def __init__(self, task="survive_day", action_repeat=TRAIN_REPEAT, pov_size=64, attack_chase_style=None):
+        if attack_chase_style is not None and attack_chase_style not in ATTACK_CHASE_STYLES:
+            raise ValueError(f"Unknown attack_chase style {attack_chase_style!r}")
+        self.aim = None
+        self.contact_branch = None
+        self.attack_chase_style = attack_chase_style
         self.task_index = TASK_INDEX[task]
         self.action_repeat = action_repeat
         # 评测脚本读这个属性决定给多大的画面；老提交没有时用默认 64。
@@ -35,6 +47,12 @@ class MacroAgent:
         self.reset()
 
     def reset(self):
+        if self.aim is not None:
+            self.aim.reset()
+        self.pursuit = None
+        if hasattr(self.contact_branch, "matches"):
+            from mc_rl.hunt_vision import PursuitMemory
+            self.pursuit = PursuitMemory(self.contact_branch)
         self.mem = EpisodeMemory()
         self.queue = []
         self.prev_state = None
@@ -44,6 +62,8 @@ class MacroAgent:
         self.safety_actions = 0
 
     def _action(self, override, observation, env):
+        if callable(override):
+            override = override(observation)
         item = override.get("place")
         if item and item != "none":
             self._last_place = (item, snapshot(observation, self.mem))
@@ -54,14 +74,7 @@ class MacroAgent:
 
     def _emit(self, steps, repeat):
         factor = max(1, TRAIN_REPEAT // max(1, int(repeat)))
-        out = []
-        for override in steps:
-            for copy in range(factor):
-                if copy == 0:
-                    out.append(override)
-                else:
-                    out.append({k: v for k, v in override.items() if k not in HIGH_LEVEL})
-        return out
+        return emit_steps(steps, factor)
 
     def __call__(self, observation, env):
         if env is not self._env:
@@ -79,10 +92,17 @@ class MacroAgent:
                     self.mem.place_table(before)
                 elif item == "furnace":
                     self.mem.place_furnace(before)
+                elif item == "torch":
+                    self.mem.record_place_torch()
                 elif item in ("dirt", "cobblestone") and self.pending == "seal_above":
                     self.mem.sealed += 1
             # repeat=1 时服务端背包确认可能迟一两刻；保留到这一拍的排队动作结束。
             if consumed or not self.queue:
+                if not consumed:
+                    if item == "crafting_table":
+                        self.mem.record_place_table_fail()
+                    elif item == "torch":
+                        self.mem.record_place_torch_fail()
                 self._last_place = None
         if self.queue:
             return self._action(self.queue.pop(0), observation, env)
@@ -92,32 +112,134 @@ class MacroAgent:
             self.mem.observe(state, macro=macro)
             state = snapshot(observation, self.mem)
         name = self.choose(observation, state)
+        correction = None
+        if self.contact_branch is not None:
+            from mc_rl.hunt_vision import ContactSequence
+            sequence = ContactSequence.plan(self.contact_branch, name, state, repeat, self.pursuit)
+            if sequence is not None:
+                correction = name, sequence
+        elif self.aim is not None:
+            self.aim.info = None
+            if self.task_index == TASK_INDEX["hunt"] or state["wooden_pickaxe"] >= 1:
+                correction = self.aim.plan(pov_array(observation, 64), state, name, repeat)
+        if correction is not None:
+            name, actions = correction
+            duration = len(actions)
+        else:
+            steps = expand(name, state, TRAIN_REPEAT, attack_chase_style=self.attack_chase_style)
+            actions = self._emit(steps, repeat)
+            duration = TRAIN_REPEAT * len(steps)
         self.macros.append(name)
         self.pending = name
         self.prev_state = state
-        steps = expand(name, state, TRAIN_REPEAT)
-        self.mem.ticks += TRAIN_REPEAT * len(steps)
+        self.mem.ticks += duration
         self.mem.decisions += 1
-        actions = self._emit(steps, repeat)
         self.queue = actions[1:]
         return self._action(actions[0], observation, env)
 
 
 class PolicyAgent(MacroAgent):
     def __init__(self, model, task="survive_day", device="cpu", deterministic=False, seed=0,
-                 pov_size=64, water_guard=False):
+                 pov_size=64, water_guard=False, move_temp=0.0, attack_prob_threshold=0.0,
+                 skill_prob_thresholds=None, torch_cooldown=0, attack_chase_style=None, hunt_locator=None,
+                 hunt_tracking=False):
         self.model = model.to(device).eval()
         self.device = device
         self.deterministic = deterministic
         self.water_guard = water_guard
+        self.move_temp = float(move_temp or 0.0)
+        self.attack_prob_threshold = float(attack_prob_threshold or 0.0)
+        self.skill_prob_thresholds = dict(skill_prob_thresholds) if skill_prob_thresholds else {}
+        self.torch_cooldown = max(0, int(torch_cooldown or 0))
+        self.frame_stack = max(1, int(getattr(model, "frame_stack", 1)))
+        self.frame_stack_meta = bool(getattr(model, "frame_stack_meta", True))
+        self.gru_hidden = max(0, int(getattr(model, "gru_hidden", 0)))
+        self.stacker = FrameStacker(self.frame_stack, pov_size, include_meta=self.frame_stack_meta)
+        self._hx = None
+        self._torch_cooldown_left = 0
+        self._seen_torches_placed = 0
         self.rng = np.random.default_rng(seed)
         import torch
 
         torch.manual_seed(seed)  # 采样可复现
-        super().__init__(task, pov_size=pov_size)
+        super().__init__(task, pov_size=pov_size, attack_chase_style=attack_chase_style)
+        branch = getattr(self.model, "hunt_branch", None)
+        if hasattr(branch, "locate") and hunt_locator is None:
+            self.contact_branch = branch
+        if hunt_tracking and hunt_locator is None:
+            raise ValueError("hunt_tracking requires hunt_locator")
+        if hunt_locator is not None:
+            if task not in ("hunt", "survive_day") or pov_size != 64:
+                raise ValueError("Visual hunt requires hunt or survive_day and 64px observations")
+            if hunt_tracking:
+                from mc_rl.hunt_tracker import HuntTracker
+                self.aim = HuntTracker(hunt_locator, device)
+            else:
+                from mc_rl.hunt_vision import HuntAim
+                self.aim = HuntAim(hunt_locator, device)
+
+    def reset(self):
+        super().reset()
+        if hasattr(self, "stacker"):
+            self.stacker.reset()
+        self._hx = None
+        self._torch_cooldown_left = 0
+        self._seen_torches_placed = 0
+
+    def _select_action_from_logits(self, logits_1d, mask_1d, state):
+        import torch
+
+        probs = torch.softmax(logits_1d, dim=-1)
+        argmax_idx = int(torch.argmax(logits_1d).item())
+
+        # 1) 稀有技能概率阈值优先：当 argmax 落在普通移动类而非关键避难/合成动作时，
+        #    若攻击/进食/火把等稀缺技能已达显著概率阈值则优先触发，减轻多数类 argmax 压制。
+        if argmax_idx not in CRITICAL_SKILL_IDS and state.get("air", 300.0) >= 290.0:
+            if self.attack_prob_threshold > 0.0 and state.get("hand") == "wooden_sword":
+                atk_id = MACRO_INDEX["attack"]
+                ach_id = MACRO_INDEX["attack_chase"]
+                p_atk = float(probs[atk_id].item()) if mask_1d[atk_id] else 0.0
+                p_ach = float(probs[ach_id].item()) if mask_1d[ach_id] else 0.0
+                if p_atk + p_ach >= self.attack_prob_threshold:
+                    return ach_id if (mask_1d[ach_id] and p_ach >= p_atk) else atk_id
+            if self.skill_prob_thresholds:
+                best_skill = None
+                for name, thresh in self.skill_prob_thresholds.items():
+                    if name not in MACRO_INDEX:
+                        continue
+                    idx = MACRO_INDEX[name]
+                    if mask_1d[idx]:
+                        p_val = float(probs[idx].item())
+                        if p_val >= float(thresh) and (best_skill is None or p_val > best_skill[0]):
+                            best_skill = (p_val, idx)
+                if best_skill is not None:
+                    return best_skill[1]
+
+        # 2) 混合解码：若配置了 move_temp > 0，且胜出动作属于纯移动/转向类，则在移动类内低温采样打破死锁，
+        #    而所有技能动作保持确定性 argmax。
+        if self.move_temp > 0.0 and argmax_idx in MOVEMENT_MACRO_IDS:
+            move_ids = [idx for idx in MOVEMENT_MACRO_IDS if mask_1d[idx]]
+            if move_ids:
+                m_logits = logits_1d[move_ids] / self.move_temp
+                m_probs = torch.softmax(m_logits, dim=-1).detach().cpu().numpy()
+                m_probs = m_probs / max(float(m_probs.sum()), 1e-8)
+                return int(self.rng.choice(move_ids, p=m_probs))
+
+        if self.deterministic:
+            return argmax_idx
+        dist = torch.distributions.Categorical(logits=logits_1d)
+        return int(dist.sample().item())
 
     def choose(self, observation, state):
         import torch
+
+        # 基于学生可观测的火把消耗记录维护冷却看门狗，防止旧权重在密闭庇护所里反复插火把
+        if self.torch_cooldown > 0:
+            if self.mem.torches_placed > self._seen_torches_placed:
+                self._seen_torches_placed = self.mem.torches_placed
+                self._torch_cooldown_left = self.torch_cooldown
+            elif self._torch_cooldown_left > 0:
+                self._torch_cooldown_left -= 1
 
         if self.water_guard and state["air"] < 280:
             self.safety_actions += 1
@@ -125,13 +247,42 @@ class PolicyAgent(MacroAgent):
 
         from mc_rl.models import to_tensors
 
+        vec = vectorize(state, self.task_index, len(TASKS))
+        pov = pov_array(observation, self.pov_size)
+        pov, vec = self.stacker.push_and_pack(
+            pov, vec, self.mem.ticks, state.get("yaw", 0.0), state.get("pitch", 0.0)
+        )
+        if self.pursuit is not None:
+            track = self.pursuit.features(pov, state)
+            state["pursuit"] = track.tolist()
+            vec = np.concatenate((vec, track))
+        mask = action_mask(state)
+        if self._torch_cooldown_left > 0:
+            mask[MACRO_INDEX["place_torch"]] = False
         batch = {
-            "vec": vectorize(state, self.task_index, len(TASKS))[None],
-            "pov": pov_array(observation, self.pov_size)[None],
-            "mask": action_mask(state)[None],
+            "vec": vec[None],
+            "pov": pov[None],
+            "mask": mask[None],
         }
+        use_custom_decode = (
+            self.move_temp > 0.0 or self.attack_prob_threshold > 0.0 or bool(self.skill_prob_thresholds)
+        )
         with torch.no_grad():
-            action, _, _ = self.model.act(to_tensors(batch, self.device), deterministic=self.deterministic)
+            tensors = to_tensors(batch, self.device)
+            if self.gru_hidden > 0:
+                logits, _, new_hx = self.model.forward_with_state(tensors, hx=self._hx)
+                self._hx = new_hx
+                if use_custom_decode:
+                    idx = self._select_action_from_logits(logits[0], mask, state)
+                elif self.deterministic:
+                    idx = int(torch.argmax(logits, dim=-1)[0].item())
+                else:
+                    idx = int(torch.distributions.Categorical(logits=logits).sample()[0].item())
+                return MACROS[idx]
+            if use_custom_decode:
+                logits, _ = self.model(tensors)
+                return MACROS[self._select_action_from_logits(logits[0], mask, state)]
+            action, _, _ = self.model.act(tensors, deterministic=self.deterministic)
         return MACROS[int(action[0])]
 
 

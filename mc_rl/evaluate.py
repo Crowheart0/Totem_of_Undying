@@ -25,7 +25,7 @@ def completed_day_from_info(info):
     })
 
 
-def _make_agent(kind, checkpoint, task, seed, device, pov_size=64):
+def _make_agent(kind, checkpoint, task, seed, device, pov_size=64, policy_kwargs=None):
     from mc_rl.agents import DaytimeScript, PolicyAgent, RandomMacroAgent
 
     if kind in ("policy", "policy_safe"):
@@ -33,7 +33,7 @@ def _make_agent(kind, checkpoint, task, seed, device, pov_size=64):
 
         model, _ = load_checkpoint(checkpoint, device)
         return PolicyAgent(model, task=task, device=device, seed=seed, pov_size=pov_size,
-                           water_guard=kind == "policy_safe")
+                           water_guard=kind == "policy_safe", **(policy_kwargs or {}))
     if kind in ("random_macro", "random_safe"):
         return RandomMacroAgent(task=task, seed=seed, water_guard=kind == "random_safe")
     if kind == "daytime":
@@ -47,6 +47,7 @@ def run_eval_episode(args):
     (kind, checkpoint, task, seed, action_repeat, record, out_dir, env_kind, env_vars,
      pov_size) = args[:10]
     cache_signature = args[10] if len(args) > 10 else None
+    policy_kwargs = args[11] if len(args) > 11 else None
     os.environ.update(env_vars or {})
     import torch
     torch.set_num_threads(1)
@@ -76,7 +77,7 @@ def run_eval_episode(args):
                            "cache_signature": cache_signature, **row}, handle)
             os.replace(temporary, path)
     try:
-        agent = _make_agent(kind, checkpoint, task, seed, "cpu", pov_size=pov_size)
+        agent = _make_agent(kind, checkpoint, task, seed, "cpu", pov_size=pov_size, policy_kwargs=policy_kwargs)
         observation = env.reset()
         mem.observe(snapshot(observation))
         done = False
@@ -133,7 +134,7 @@ def run_eval_episode(args):
 
 def evaluate_parallel(kind, checkpoint=None, seeds=EVAL_SEEDS, task="survive_day", action_repeat=8,
                       workers=10, record=False, out_dir=None, env_kind="minerl", env_vars=None,
-                      pov_size=None, validation=False):
+                      pov_size=None, validation=False, policy_kwargs=None):
     from survive_day.scoring import check_seeds, summarize
 
     seeds = tuple(seeds)
@@ -154,7 +155,7 @@ def evaluate_parallel(kind, checkpoint=None, seeds=EVAL_SEEDS, task="survive_day
     if not seeds or workers < 1:
         raise ValueError("Need nonempty seeds and positive workers")
     jobs = [(kind, checkpoint, task, s, action_repeat, record, out_dir, env_kind, env_vars,
-             pov_size) for s in seeds]
+             pov_size, None, policy_kwargs) for s in seeds]
     ctx = mp.get_context("spawn")
     with ctx.Pool(min(workers, len(jobs))) as pool:
         episodes = pool.map(run_eval_episode, jobs)

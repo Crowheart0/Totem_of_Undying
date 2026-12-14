@@ -41,22 +41,29 @@ NEARBY = {
 
 class MockSurviveEnv:
     def __init__(self, seed=0, action_repeat=8, privileged=True, max_episode_steps=MAX_EPISODE_STEPS,
-                 night_damage=True):
+                 night_damage=True, start_profile=None):
         self.seed = int(seed)
         self.action_repeat = int(action_repeat)
         self.privileged = privileged
         self.max_episode_steps = int(max_episode_steps)
         self.night_damage = night_damage
+        self.start_profile = start_profile
+        self.time_offset = 0
         self.action_space = _NoOpSpace()
 
     # ------------------------------------------------------------ 世界
     def set_seed(self, seed):
         self.seed = int(seed)
 
+    def set_start_profile(self, profile):
+        self.start_profile = dict(profile) if isinstance(profile, dict) else profile
+        return True
+
     def reset(self):
         rng = np.random.default_rng(self.seed)
         self.rng = np.random.default_rng(self.seed + 7919)
         self.ticks = 0
+        self.time_offset = 0
         self.x, self.y, self.z = 0.5, 64.0, 0.5
         self.ground = 64.0
         self.yaw = float(rng.uniform(-180, 180))
@@ -69,6 +76,26 @@ class MockSurviveEnv:
         self.animals = [[float(rng.uniform(-20, 20)), float(rng.uniform(-20, 20)),
                          str(rng.choice(["Cow", "Pig", "Sheep", "Chicken", "Rabbit"])), 10.0]
                         for _ in range(4)]
+        profile = self.start_profile
+        if isinstance(profile, dict):
+            for entry in profile.get("inventory") or ():
+                item = entry.get("type")
+                qty = int(entry.get("quantity", 0))
+                if item in self.inv and qty > 0:
+                    self.inv[item] += qty
+            if "food" in profile and profile["food"] is not None:
+                self.food = float(np.clip(profile["food"], 0.0, 20.0))
+            if "food_saturation" in profile and profile["food_saturation"] is not None:
+                self.saturation = float(np.clip(profile["food_saturation"], 0.0, self.food))
+            if "start_time" in profile and profile["start_time"] is not None:
+                self.time_offset = max(0, int(profile["start_time"]))
+            if profile.get("mock_near_animals"):
+                # 中段狩猎开局：把前两只大型动物放在近中距，提供密集实战交战样本
+                for idx in range(min(2, len(self.animals))):
+                    ang = float(rng.uniform(-math.pi, math.pi))
+                    r = float(rng.uniform(3.5, 6.5))
+                    self.animals[idx] = [self.x + math.cos(ang) * r, self.z + math.sin(ang) * r,
+                                         str(rng.choice(["Cow", "Pig", "Sheep"])), 10.0]
         self.items = []
         self.break_progress = 0
         self.use_progress = 0
@@ -203,7 +230,8 @@ class MockSurviveEnv:
         elif not action.get("use"):
             self.use_progress = 0
         self.ticks += 1
-        self.food_timer += 1
+        # 疾跑跳跃消耗更多饱食度，贴近真实 Minecraft 饥饿机制
+        self.food_timer += 6 if (action.get("sprint") and action.get("jump")) else 1
         if self.food_timer >= 900:
             self.food_timer = 0
             if self.saturation > 0:
@@ -212,7 +240,8 @@ class MockSurviveEnv:
                 self.food = max(0.0, self.food - 1)
         if self.food <= 0 and self.ticks % 80 == 0:
             self.life -= 1
-        night = 13000 <= self.ticks <= 23000
+        world_ticks = self.ticks + self.time_offset
+        night = 13000 <= world_ticks <= 23000
         if self.night_damage and night and not self.sealed and self.rng.random() < 1 / 120:
             self.life -= 3
         if self.ticks % 80 == 0 and self.food >= 18 and self.life < 20:
@@ -257,7 +286,7 @@ class MockSurviveEnv:
 
     # ------------------------------------------------------------ 观测
     def _sun(self):
-        t = self.ticks % 24000
+        t = (self.ticks + self.time_offset) % 24000
         if t < 12000:
             return 1.0
         if t < 13500:

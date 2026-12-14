@@ -5,7 +5,7 @@
     学号/
     ├── submission.py
     ├── weights/best.pt
-    ├── code/mc_rl/{agents,ppo,imitation,expert}.py
+    ├── code/        策略和训练所依赖的算法源码
     ├── results/{policy,noop,daytime,random_macro}.json + dashboard.html + replay/*.html
     ├── pre.pptx
     └── report.pdf
@@ -25,8 +25,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# 提交包里 code/ 只放实际改过的算法文件（路线 3 全部四个）
-CODE_FILES = ["agents.py", "ppo.py", "imitation.py", "expert.py"]
+# v9 的 73 维输入、34 个动作与可选单帧视觉分支都需要随权重交付。
+CODE_FILES = [
+    "agents.py", "ppo.py", "imitation.py", "expert.py",
+    "models.py", "features.py", "macros.py", "hunt_vision.py",
+    "task_env.py", "privileged.py", "vec_env.py",
+]
 
 
 def copy_if(src: Path, dst: Path):
@@ -34,7 +38,7 @@ def copy_if(src: Path, dst: Path):
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
         return True
-    print(f"  [缺] {src.relative_to(ROOT) if src.is_relative_to(ROOT) else src}")
+    print(f"  [缺] {src.relative_to(ROOT) if ROOT in src.parents else src}")
     return False
 
 
@@ -62,11 +66,13 @@ def build(staging: Path, sid: str) -> list:
     else:
         need(ROOT / "weights" / "best.pt", staging / "weights" / "best.pt", "weights/best.pt")
 
-    # code/：只放四个改过的算法文件
+    # 只打包算法源码，不打包示范、额外权重或评测环境。
     for name in CODE_FILES:
         src = ROOT / "mc_rl" / name
         if copy_if(src, staging / "code" / "mc_rl" / name):
             print(f"  [OK] code/mc_rl/{name}")
+        else:
+            missing.append(f"code/mc_rl/{name}")
 
     # results/：四个评测 json + dashboard + replay
     for name in ("policy", "noop", "daytime", "random_macro"):

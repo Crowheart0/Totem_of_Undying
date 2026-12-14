@@ -7,10 +7,11 @@ from collections import deque
 
 import numpy as np
 
-from mc_rl.features import EpisodeMemory, pov_array, snapshot, vector_size, vectorize
-from mc_rl.macros import MACROS, NUM_MACROS, action_mask, expand
-from mc_rl.privileged import extract
+from mc_rl.features import EpisodeMemory, FrameStacker, pov_array, snapshot, stacked_vector_size, vector_size, vectorize
+from mc_rl.macros import MACROS, NUM_MACROS, action_mask, emit_steps, expand
+from mc_rl.privileged import compute_aux_targets, extract, resolve_start_profile
 from mc_rl.tasks import TASK_INDEX, TASKS, TaskTracker, classify_death, get_task
+from survive_day.constants import MAX_EPISODE_STEPS
 
 RECORD_KEYS = ("life", "food", "saturation", "sun", "light", "sky", "dy", "pitch", "yaw",
                "x", "y", "z", "log", "planks", "stick", "crafting_table", "wooden_sword",
@@ -26,20 +27,32 @@ def merge_action(no_op, override):
 
 class TaskEnv:
     def __init__(self, base_factory, action_repeat=8, record=False, record_every=1,
-                 expert=None, pov_size=64):
+                 expert=None, pov_size=64, frame_stack=1, frame_stack_meta=True, start_profile=None,
+                 contact_branch=None):
         """base_factory(seed) -> 环境。环境若有 set_seed(seed) 就复用，否则重建。"""
+        self.contact_branch = contact_branch
         self.base_factory = base_factory
         self.action_repeat = int(action_repeat)
         self.record = record
         self.record_every = max(1, int(record_every))
         self.expert = expert
         self.pov_size = pov_size
+        self.frame_stack = max(1, int(frame_stack))
+        self.frame_stack_meta = bool(frame_stack_meta)
+        self.start_profile = start_profile
+        self.stacker = FrameStacker(self.frame_stack, self.pov_size, include_meta=self.frame_stack_meta)
         self.base = None
         self.seed = None
         self.num_tasks = len(TASKS)
-        self.obs_size = vector_size(self.num_tasks)
+        self.obs_size = stacked_vector_size(self.frame_stack, self.num_tasks, include_meta=self.frame_stack_meta)
+        self.pursuit = None
+        if hasattr(contact_branch, "matches"):
+            self.obs_size += 4 + int(contact_branch.escape is not None)
         self.task = None
         self.history = deque(maxlen=8)
+        self.masked_expert_actions = 0
+        self.last_expert_masked = False
+        self._tick_offset = 0
 
     # ------------------------------------------------------------ 生命周期
     def _ensure_base(self, seed):
@@ -56,10 +69,19 @@ class TaskEnv:
     def reset(self, task=None, seed=0):
         self.task = get_task(task) if isinstance(task, str) else (task or TASKS[0])
         self.task_index = TASK_INDEX[self.task.name]
+        profile = resolve_start_profile(self.start_profile, self.task.name)
         self._ensure_base(seed)
+        profile_setter = getattr(self.base, "set_start_profile", None)
+        if profile_setter is not None:
+            profile_setter(profile)
+        self._tick_offset = int((profile or {}).get("start_time", 0))
         raw = self.base.reset()
         self.no_op = self.base.action_space.no_op()
         self.mem = EpisodeMemory()
+        if hasattr(self.contact_branch, "matches"):
+            from mc_rl.hunt_vision import PursuitMemory
+            self.pursuit = PursuitMemory(self.contact_branch)
+        self.mem.ticks = self._tick_offset
         self.mem.observe(snapshot(raw))
         self.state = snapshot(raw, self.mem)
         self.priv = extract(raw)
@@ -70,6 +92,9 @@ class TaskEnv:
         self.episode_return = 0.0
         self.frames = []
         self.trace = []
+        self.masked_expert_actions = 0
+        self.last_expert_masked = False
+        self.stacker.reset()
         if self.expert is not None:
             self.expert.reset(self.task)
         self._record(raw, "reset", 0.0, [])
@@ -84,19 +109,43 @@ class TaskEnv:
 
     # ------------------------------------------------------------ 观测
     def observation(self, raw):
+        if self.contact_branch is not None:
+            self._last_raw = raw
+        vec = vectorize(self.state, self.task_index, self.num_tasks)
+        pov = pov_array(raw, self.pov_size)
+        pov, vec = self.stacker.push_and_pack(
+            pov, vec, self.mem.ticks, self.state.get("yaw", 0.0), self.state.get("pitch", 0.0)
+        )
+        if self.pursuit is not None:
+            vec = np.concatenate((vec, self.pursuit.features(pov, self.state)))
         return {
-            "vec": vectorize(self.state, self.task_index, self.num_tasks),
-            "pov": pov_array(raw, self.pov_size),
+            "vec": vec,
+            "pov": pov,
             "mask": action_mask(self.state),
         }
 
-    def expert_action(self):
+    def aux_targets(self):
+        return compute_aux_targets(self.state, self.priv, pov_size=self.pov_size)
+
+    def step_meta(self):
+        return {
+            "decision_index": int(self.mem.decisions),
+            "tick": int(self.mem.ticks),
+            "yaw": float(self.state.get("yaw", 0.0)),
+            "pitch": float(self.state.get("pitch", 0.0)),
+        }
+
+    def expert_action(self, invalid_as_none=False):
         if self.expert is None:
+            self.last_expert_masked = False
             return -1
         name = self.expert.act(self.state, self.priv, self.mem, self.tracker)
         index = MACROS.index(name)
         if not action_mask(self.state)[index]:
-            return MACROS.index("noop")
+            self.masked_expert_actions += 1
+            self.last_expert_masked = True
+            return -1 if invalid_as_none else MACROS.index("noop")
+        self.last_expert_masked = False
         return index
 
     # ------------------------------------------------------------ 推进
@@ -109,13 +158,24 @@ class TaskEnv:
             macro = "noop"
         prev = self.state
         ticks_before = self.mem.ticks
-        raw = None
+        raw = self._last_raw if self.contact_branch is not None else None
         done = False
         info = {}
         executed = 0
         placed = set()
         before_step = prev
-        for override in expand(macro, prev, self.action_repeat):
+        repeat = self.action_repeat
+        steps = expand(macro, prev, repeat)
+        if self.contact_branch is not None:
+            from mc_rl.hunt_vision import ContactSequence
+            # H4E workers run the underlying environment at one tick per action.
+            # Keep ordinary macro timing, including camera and one-shot commands.
+            repeat = 1
+            steps = (ContactSequence.plan(self.contact_branch, macro, prev, repeat, self.pursuit)
+                     or emit_steps(steps, self.action_repeat))
+        for override in steps:
+            if callable(override):
+                override = override(raw)
             raw, _r, done, info = self.base.step(merge_action(self.no_op, override))
             executed += 1
             after_step = snapshot(raw, self.mem)
@@ -125,12 +185,22 @@ class TaskEnv:
             before_step = after_step
             if done:
                 break
-        self.mem.ticks = int(info.get("survival_steps", ticks_before + executed * self.action_repeat))
+        self.mem.ticks = self._tick_offset + int(
+            info.get("survival_steps", (ticks_before - self._tick_offset) + executed * repeat)
+        )
         self.mem.decisions += 1
         self.mem.last_macro = macro
         current = snapshot(raw, self.mem)
-        if macro == "place_table" and "crafting_table" in placed:
-            self.mem.place_table(prev)
+        if macro == "place_table":
+            if "crafting_table" in placed:
+                self.mem.place_table(prev)
+            else:
+                self.mem.record_place_table_fail()
+        if macro == "place_torch":
+            if "torch" in placed:
+                self.mem.record_place_torch()
+            else:
+                self.mem.record_place_torch_fail()
         if macro == "place_furnace" and "furnace" in placed:
             self.mem.place_furnace(prev)
         if macro == "seal_above" and placed.intersection(("dirt", "cobblestone")):
@@ -144,7 +214,8 @@ class TaskEnv:
         died = self.state["alive"] < 0.5 or not info.get("alive", True)
         if died:
             self.state["alive"] = 0.0
-        timeout = (not done) and self.mem.ticks >= self.task.horizon
+        elapsed_ticks = self.mem.ticks - self._tick_offset
+        timeout = (not done) and (elapsed_ticks >= self.task.horizon or self.mem.ticks >= MAX_EPISODE_STEPS)
         complete_stop = self.task.stop_on_success and self.tracker.complete
         final = done or timeout
         reward, newly = self.tracker.update(self.state, macro, ticks, self.priv, final=final)
@@ -181,6 +252,7 @@ class TaskEnv:
             life=float(self.state["life"]),
             food=float(self.state["food"]),
             return_=round(self.episode_return, 3),
+            masked_expert_actions=int(self.masked_expert_actions),
         )
         return summary
 
@@ -228,12 +300,17 @@ def make_base_factory(kind="minerl", privileged=True, action_repeat=8,
 
             env = make_env(seed, action_repeat=action_repeat, strip_reward=False,
                            resolution=resolution)
-        from mc_rl.privileged import set_world_seed
+        from mc_rl.privileged import set_start_profile, set_world_seed
 
         def set_seed(new_seed):
             return set_world_seed(env, new_seed)
 
         env.set_seed = set_seed
+        if privileged:
+            def _set_profile(new_profile):
+                return set_start_profile(env, new_profile)
+
+            env.set_start_profile = _set_profile
         return env
 
     return factory

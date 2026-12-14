@@ -1,80 +1,148 @@
-# BC / DAgger 初始化权重（C 交付给 D 用于 DAPG）
+<!-- BC_DELIVERY -->
+# BC v9 权重与 DAPG 初始化
 
-本目录用于组内共享模仿学习初始化权重，供 D 在路线 3（DAPG）中通过 `--init` 加载；最终打包提交时 `scripts/package_submission.py` 按白名单只打包 `weights/best.pt`，本目录不会进入提交压缩包。
+**建议 D 先比较 S1G 和 H4E。** 在固定 10 种子的对照中，S1G 活过全天的局数最多（8 局），H4E 同局做齐木镐、木剑并活过全天的次数最多（6 局）。若要单独验证进食，比较 H4E 和 H4F。若要验证追踪与脱困，比较 H4F 和 H4G。
 
-## 权重清单
+## 四个版本有什么区别
 
-| 文件 | 来源 | 推荐用途 | 架构 / 特征 | 画面尺寸 | 离线指标（独立世界种子验证） | 真机闭环诊断（独立未见种子） | SHA-256 |
+**每个 `.pt` 都能独立加载，选一个即可。** 四版共用 S1G 的采木、合成和生存主干，动作集中都包含狩猎和进食。后续版本逐步增加专门的决策分支。
+
+| 版本 | 权重文件 | 策略差异 |
+| --- | --- | --- |
+| **S1G · 采木与生存** | [`bc_v9_wood_tools_r3s1.pt`](bc_v9_wood_tools_r3s1.pt) | 由主干直接选择宏动作，用于衡量后续改动对采木、制作工具和全天生存的影响。 |
+| **H4E · 出手前对准** | [`bc_v9_wood_tools_r3s1_h4e.pt`](bc_v9_wood_tools_r3s1_h4e.pt) | 在 S1G 上增加视觉定位。白天持剑追击时，在 12 刻内每 3 刻复查一次画面并调整镜头，目标居中且在画面中足够大时才出手。 |
+| **H4F · 拾肉后进食** | [`bc_v9_wood_tools_r3s1_h4f.pt`](bc_v9_wood_tools_r3s1_h4f.pt) | 保留 H4E 的狩猎策略。背包有肉、饱食度未满且环境允许时，仅调整“拿出肉”和“进食”两个动作的分数。无肉时与 H4E 一致。 |
+| **H4G · 出手后追踪与脱困** | [`bc_v9_wood_tools_r3s1_h4g.pt`](bc_v9_wood_tools_r3s1_h4g.pt) | 保留 H4F 的进食分支。出手后最多跟踪目标 36 刻，根据后续画面调整追击方向。追击受阻时，可改选前跳、转向等动作。 |
+
+## 冻结 BC 的全天表现
+
+各版本使用作业 v1.2.0 的 10 个固定种子，自然开局完成 `survive_day` 评测。**双工具且全天**按同局统计。例如 H4G 做齐双工具和活过全天各有 7 局，同时达成的只有 4 局。
+
+| 版本 | 完成全天 | 首木 | 双工具 | 双工具且全天 | 拾肉 | 进食 | 中位存活刻 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| S1G | **8/10** | 7/10 | 6/10 | 4/10 | 0/10 | 0/10 | 23,965 |
+| H4E | 7/10 | 6/10 | 6/10 | **6/10** | 1/10 | 0/10 | 23,944 |
+| H4F | 4/10 | 6/10 | 6/10 | 4/10 | 2/10 | 0/10 | 12,581 |
+| H4G | 7/10 | 7/10 | **7/10** | 4/10 | 1/10 | 0/10 | 23,968 |
+
+- **为什么保留 H4E？** H4E 做齐双工具的 6 局全部活过全天，其中 1 局确认主动狩猎并拾肉。H4F 虽有 2 局确认主动狩猎并拾肉，但全天只完成 4 局。它的 6 次死亡都发生在获得肉之前，无法归因于新增的进食分支。
+- **H4F 为什么没有进食？** 两局拾肉后饱食度始终为 20，角色一直处于饱食状态。另做的预置食物测试中，开局饱食度为 10–17 时，H4F 有 8/8 局成功进食，H4E 为 1/8。该专项测试单独统计。
+- **H4G 的追踪有效吗？** 本轮证据有限。唯一一次拾肉发生在首次持剑之前，未确认主动狩猎。17 次产生追踪信号的决策中，13 次来自同一处白桦树桩的误识别。受阻恢复分支未触发。
+
+S1G 和 H4E 取自已核验的历史记录。相同种子的实际出生点也可能不同，以上结果不能预测 DAPG 排名。最终由 D 在独立验证世界比较训练后的表现。
+
+[评测口径与逐局分析](../docs/v9_r3s1_bc_fullday.md) · [40 局明细](../docs/v9_r3s1_bc_fullday.csv)
+
+组内交接包 `BC_v9_for_D.zip` 另附四版同步回放和逐版 JSON。
+
+## D 如何加载和比较
+
+1. **选权重。** 直接调用 [`scripts/mcrl.py ppo`](../scripts/mcrl.py) 时，用 `--init` 指定上表中的文件。`scripts/train_dapg.sh` 默认加载旧版 `bc_v4_dagger.pt`。使用该脚本时需显式指定文件，例如 `export INIT_CKPT=checkpoints/bc_v9_wood_tools_r3s1_h4e.pt`。
+2. **统一训练条件。** 固定任务比例、训练种子和决策预算。启用持续模仿时，S1G、H4E 的生存老师默认在饱食度低于 15 时考虑进食，H4F、H4G 的阈值为 18。建议对照时统一传入 `--teacher-eat-below 18`。这项参数只影响训练老师。
+3. **比较同局表现。** 先看全天存活和同局完成双工具，再看主动狩猎拾肉、持肉且饥饿时的进食。按作业第七节累计全组策略训练用量，10 万决策步或 100 局先到为准。用独立种子调参，固定评测种子留给冻结后的报告。
+
+以 H4E 为例，以下参数可加入现有的 `python scripts/mcrl.py ppo` 命令。
+
+```text
+--init checkpoints/bc_v9_wood_tools_r3s1_h4e.pt --pov-size 64 --action-repeat 8 --start-profile none --teacher-eat-below 18
+```
+
+**H4G 接入时请检查输入维度。** 四版主干都是 73 维。H4G 运行时还需要 4 个目标关联特征和 1 个受阻标记，共 78 维。使用本版 `PolicyAgent` 或配置了 `contact_branch` 的 `TaskEnv` 会自动补齐。只传 73 维时，H4G 的动作分数与 H4F 相同。
+
+<details>
+<summary>模型配置、环境节奏和源码依赖</summary>
+
+四版均使用单帧 64×64 RGB、`cnn_v2`、CoordConv 和 34 个宏动作。加载时由权重配置自动启用下列分支，无需另配定位器或加载前一版权重。
+
+| 版本 | 视觉定位与出手复查 | 进食 | 追踪与脱困 | 运行时向量 |
+| --- | --- | --- | --- | ---: |
+| S1G | 关闭 | 关闭 | 关闭 | 73 |
+| H4E | 开启 | 关闭 | 关闭 | 73 |
+| H4F | 开启 | 开启 | 关闭 | 73 |
+| H4G | 开启 | 开启 | 开启 | 78 |
+
+已逐项核对权重。H4E 保留 S1G 的全部 28 个模型张量，H4F 保留 H4E 的全部 100 个，H4G 保留 H4F 的全部 104 个。新增分支会改变动作选择，实际走过的路线和存活结果仍可能不同。
+
+- [模型](../mc_rl/models.py)读取 `hunt_centered`、`meal_branch`、`hunt_follow` 和 `hunt_recovery` 等配置。[代理](../mc_rl/agents.py)和[视觉模块](../mc_rl/hunt_vision.py)使用标准观测和自身动作历史。H4G 的追踪由 `PursuitMemory` 实现。
+- 训练时使用配套的[特征](../mc_rl/features.py)、[宏动作](../mc_rl/macros.py)、[老师](../mc_rl/expert.py)、[任务环境](../mc_rl/task_env.py)和[并行环境](../mc_rl/vec_env.py)。H4 系列在训练入口自动启用底层逐刻反馈，常规宏动作保持 8 刻节奏。
+- 固定种子的冻结评测使用 CPU、`deterministic=True`、`water_guard=False`，底层环境 `action_repeat=1`。组内包的 `reference/` 可用于核对源码。
+
+</details>
+
+<details>
+<summary>只读检查四份权重的 SHA-256、架构和分支配置</summary>
+
+在包含四份权重的仓库根目录执行。预期每个版本各打印一行 `OK`，不会启动游戏或训练。
+
+```bash
+python - <<'PY'
+from hashlib import sha256
+from pathlib import Path
+from mc_rl.agents import PolicyAgent
+from mc_rl.models import load_checkpoint
+
+files = {
+    "S1G": ("bc_v9_wood_tools_r3s1.pt", "c661ad417f27afde899d5ff340a149eb0d849479e3d0d39bd010eaf56015015f"),
+    "H4E": ("bc_v9_wood_tools_r3s1_h4e.pt", "36b8cc93604366cff3d9ce62a049884ef07186843592cab0d58c39feef65a096"),
+    "H4F": ("bc_v9_wood_tools_r3s1_h4f.pt", "021dabd7ca472e5d6ad8683488140c767335636d90422e0e96c4a01613a155ca"),
+    "H4G": ("bc_v9_wood_tools_r3s1_h4g.pt", "f046f26adc34864e289cbe3c24287a049ece97ea280577af591eab60cef76981"),
+}
+for name, (filename, digest) in files.items():
+    path = Path("checkpoints") / filename
+    assert sha256(path.read_bytes()).hexdigest() == digest, name
+    model, _ = load_checkpoint(path, device="cpu", upgrade=True)
+    agent = PolicyAgent(model, device="cpu", deterministic=True, water_guard=False)
+    assert (model.vec_dim, model.num_actions, agent.pov_size) == (73, 34, 64)
+    config = model.config()
+    assert config["arch"] == "cnn_v2" and config["coord_conv"]
+    assert config.get("frame_stack", 1) == 1
+    assert (agent.contact_branch is not None) == (name != "S1G")
+    assert bool(config.get("hunt_centered")) == (name != "S1G")
+    assert bool(config.get("meal_branch")) == (name in {"H4F", "H4G"})
+    for key in ("hunt_follow", "hunt_recovery"):
+        assert bool(config.get(key)) == (name == "H4G")
+    print(name, "OK")
+PY
+```
+
+</details>
+
+<!-- /BC_DELIVERY -->
+
+## 归档与正式提交
+
+四份 v9 权重供组内选型。正式作业按[第五节](../Homework2-Minecraft.md)和[打包脚本](../scripts/package_submission.py)收集 `submission.py` 实际使用的 `weights/best.pt`、修改过的算法源码和规定的评测材料。原始示范、各轮实验脚本和中间检查点留在本地归档。
+
+<details>
+<summary>训练来源、共享基线与历史验证记录</summary>
+
+S1G 使用 214 个训练世界、19 个验证世界，共 77,292 条样本，自然开局，`aux_coef=0`。这些世界与固定评测种子及 D 的预留种子 `1300–1999` 分开。下列三个历史权重继续保留，供旧脚本和早期实验使用。
+
+| 文件 | 来源 | 推荐用途 | 架构 / 特征 | 画面尺寸 | 离线指标（验证世界） | 真机闭环评测（`deterministic=True`，无 `water_guard`） | SHA-256 |
 | --- | --- | --- | --- | ---: | --- | --- | --- |
-| `bc_v7_chop6.pt` | 自包含 v7 老师全技能链示范 + 阶段清洗 + 夜间避难因果不变性增强（总样本 86,091 条，121 训练 / 11 验证世界，官方 `chop=6`） | **最新主推 DAPG `--init`** | `cnn_v2` / 69 维 | `64×64` | `val_acc 74.2%` / `skill_acc 51.8%` / `vis_acc 28.3%` / `craft_acc 72.3%` / `day_trb 7.6%` / `night_ent 0.25` | 9 种子纯贪心 2 轮实测（18 局，无 `water_guard`）：**16/18（88.9%）满血通关（8/9 + 8/9）**，中位 **23,953 刻**，**0 溺水**，均分 **83.06**（第 1 轮 **85.56**，`log 4/9 · table 3/9 · tool 3/9 · shelter 8/9`，2 局 100/100 完整链） | `d220e55ec9be1bf3b49d9b7be1bf97daa63a313828b8d61508b7ff21eb2a0247` |
-| `bc_v4_dagger.pt` | BC v4 + 2 轮真实 DAgger（累积 36,565 条） | 历史对照 | `cnn` / 67 维 | `64×64` | `val_acc 59.1%` / `skill_acc 49.6%` / `rare_acc 29.9%` | 诊断种子 1102/1122：中位存活 **21,086 刻**，**2/4 通关**，**3/3 首次缺氧恢复** | `47d13b071d2dc280344c39e607d9cd13d926dbc4081b875463c90c35eec86c32` |
-| `bc_v4.pt` | 旧版老师纯 BC v4（29,365 条，15 训练 + 3 验证世界） | 历史消融对照 | `cnn` / 67 维 | `64×64` | `val_acc 68.2%` / `skill_acc 48.9%` / `rare_acc 23.8%` | 诊断种子 1102/1122：中位存活 **16,256 刻**，**1/4 通关** | `d148d1c99eeb81abe5f23dafc0f7b4dac3a11adf8bace99396df0a77a31ddce8` |
+| `bc_v7_chop6.pt` | 自包含 v7 老师全技能链示范 + 阶段清洗 + 夜间避难因果不变性增强（86,091 条，121 训练 / 11 验证世界，官方 `chop=6`） | 历史主基线对照 | `cnn_v2` / 69 维 / 33 宏动作 | `64×64` | `val_acc 74.2%` / `skill_acc 51.8%` / `vis_acc 28.3%` / `craft_acc 72.3%` / `day_trb 7.6%` / `night_ent 0.25` | `VAL_DIAG_SEEDS` 9 种子 2 轮（18 局）：16/18（88.9%）满血通关，中位 23,953 刻，0 溺水 / 2 夜怪或洞穴死，均分 83.06，`log 6/18`、`table 3/18`、`both_tools 2/18`、2 局 100/100 | `d220e55ec9be1bf3b49d9b7be1bf97daa63a313828b8d61508b7ff21eb2a0247` |
+| `bc_v4_dagger.pt` | BC v4 + 2 轮真实 DAgger（累积 36,565 条） | 历史对照 | `cnn` / 67 维 | `64×64` | `val_acc 59.1%` / `skill_acc 49.6%` / `rare_acc 29.9%` | 诊断种子 1102/1122：中位存活 21,086 刻，2/4 通关，3/3 首次缺氧恢复 | `47d13b071d2dc280344c39e607d9cd13d926dbc4081b875463c90c35eec86c32` |
+| `bc_v4.pt` | 旧版老师纯 BC v4（29,365 条，15 训练 + 3 验证世界） | 历史消融对照 | `cnn` / 67 维 | `64×64` | `val_acc 68.2%` / `skill_acc 48.9%` / `rare_acc 23.8%` | 诊断种子 1102/1122：中位存活 16,256 刻，1/4 通关 | `d148d1c99eeb81abe5f23dafc0f7b4dac3a11adf8bace99396df0a77a31ddce8` |
 
-> 种子隔离：
-> - `bc_v7_chop6.pt` 训练/验证世界来自 `4000-4999`（v7 老师全技能链）与 `2000-2061`（v4 `chop=6` 与缺氧恢复），按 `seed % 20 == 1` 严格固定划分 121 训练 / 11 验证世界，与官方 10 评测种子（`EVAL_SEEDS`）、9 种子闭环验证集（`1162, 1222, 1242, 10010-10015`）及 D 的 DAPG 预留种子（`1300-1999`）完全不相交。
-> - `bc_v7_chop6.pt` 的 69 维特征与 `cnn_v2` 架构完全向后兼容旧 67 维权重，并直接兼容 `main` 原版 `mc_rl/ppo.py`（已通过 `mock` 环境 `--init` 端到端冒烟）；最终提交打包时请 A 确认白名单包含 `mc_rl/models.py` 与 `mc_rl/features.py`。
+### S1G 与[三种基线策略](../docs/report_A.md)的固定种子对照
 
-## `bc_v7_chop6.pt` 9 种子纯贪心实测对照（`deterministic=True`，无 `water_guard`）
+测试种子：`11, 23, 47, 83, 149, 211, 307, 401, 503, 607`（`action_repeat=1`、`deterministic=True`、关闭 `water_guard`，与 `submission.py` / `evaluate(agent)` 完全一致；此表仅作与三基线的只读对照及纯 BC 消融行）。
 
-测试种子：`1162, 1222, 1242, 10010, 10011, 10012, 10013, 10014, 10015`（与 `submission.py` 推理口径完全一致，官方 `chop=6`）。
+| 策略 | 中位存活步数 | 活过一天（≥23800） | 满血通关 | 官标均分 | `log1` / `place_table` / `both_tools` / `shelter` | 死因分布 |
+| --- | ---: | :---: | :---: | :---: | :---: | --- |
+| `noop` | 17,498.5 | 1/10 | — | — | — | `night_monster×6, fall×1, other×1, cave×1` |
+| `daytime`（含守卫） | 18,570.5 | 3/10 | — | — | — | `night_monster×4, cave×3` |
+| `random_macro` | 23,076.5 | 5/10 | — | — | — | `cave×3, night_monster×2` |
+| **`bc_v9_wood_tools_r3s1.pt`（纯 BC）** | **23,965.0** | **8/10** | **8/10** | **79.50** | **7/10 · 7/10 · 6/10 · 6/10** | **`cave×1, drown×1`（0 夜怪死）** |
 
-| 模型 | 通关率（满血） | 中位存活刻数 | 均分 | `log` | `table` | `tool` | `shelter` | 溺水 |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| 旧基线 `bc_v6_chop6.pt`（4 轮均值） | 7.5/9 (83.3%) | ~23,945 | — | 3.0/9 | 1.8/9 | 1.0/9 | 7.5/9 | 0 |
-| **`bc_v7_chop6.pt`（第 1 轮）** | **8/9 (88.9%，8 满血)** | **23,949** | **85.56** | **4/9** | **3/9** | **3/9** | **8/9** | **0** |
-| **`bc_v7_chop6.pt`（第 2 轮）** | **8/9 (88.9%，8 满血)** | **23,957** | **80.56** | 2/9 | 0/9 | 0/9 | 6/9 | **0** |
-| **`bc_v7_chop6.pt`（2 轮合计 18 局）** | **16/18 (88.9%，16 满血)** | **23,953** | **83.06** | **3.0/9** | **1.5/9** | **1.5/9** | **7.0/9** | **0/18** |
+### S1G 与 v7 的独立验证结果
 
-- 两轮实测覆盖了全部 9 个独立种子满血通关，夜间 `place_table / craft_planks` 死锁归零（`0/18`），第 1 轮在 `seed 1242` 与 `seed 10015` 均以纯贪心打出 **100/100 完整技能链**（砍树→工作台→木剑+木镐→5–6 格深井封顶）。
-- 后续若需扩展 `homing / combat / cook` 技能，可直接基于现有 `runs/bc_v7/` 示范库增量追加对应子任务 `.npz` 续训（69 维向量与 33 个宏动作已预留扩展位）。
+| 测试集 | 模型 | 通关率（满血） | 入夜存活率 | 中位刻数 | 官标均分 | `log1` | `table` | `both_tools` | 100/100 局数 | 溺水 / 夜怪死 |
+| --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `VAL_DIAG_SEEDS`（9 种子 × 2 轮） | `bc_v7_chop6.pt` | 16/18 (88.9%, 16) | 16/18 (88.9%) | 23,953 | 83.06 | 6/18 (33.3%) | 3/18 (16.7%) | 2/18 (11.1%) | 2/18 (11.1%) | 0 / 2 |
+| `VAL_DIAG_SEEDS`（9 种子 × 1 轮） | **`bc_v9_wood_tools_r3s1.pt`** | 7/9 (77.8%, 7) | **7/7 (100%)** | **23,968** | 73.89 | **5/9 (55.6%)** | **4/9 (44.4%)** | **4/9 (44.4%)** | **3/9 (33.3%)** | **0 / 0** |
+| `18510–18518`（9 种子 × 1 轮） | **`bc_v9_wood_tools_r3s1.pt`** | **7/9 (77.8%, 6)** | **7/7 (100%)** | **23,968** | **73.33** | 3/9 (33.3%) | **3/9 (33.3%)** | **3/9 (33.3%)** | **2/9 (22.2%)** | **0 / 0** |
 
-### 已知边界与 DAPG 协作建议
+合并固定种子 10 局与独立验证 18 局，S1G 共 22/28 局完成全天，21/28 局满血完成，13/28 局获得双工具。此处统计仅用于回顾 S1G。
 
-- **主生存链已扎实掌握**：防溺水（0/18 溺水）、砍树→工作台→木剑/木镐、日落前深井封顶与夜间零 `place_table` 死锁均已通过 18 局纯贪心实测验证，可直接稳定支撑 `survive_day` 满分 100/100。
-- **狩猎 / 进食 / 火把尚未在实战中掌握**：虽然新版老师（`mc_rl/expert.py`）已补齐三项技能链且 `mc_rl/imitation.py` 已内置对应的因果增强，但受限于单帧 `64×64` 无记忆视野、`action_repeat=8` 控制粒度与本版权重（`bc_v7_h`）训练集中稀缺样本数（`attack 176`、`equip_meat / eat` 各 `2`、`craft_torch / place_torch` 各 `4`），当前权重在 18 局 `survive_day` 实测中 `meat / eat / torch` 触发率均为 `0/18`（已具备手持肉 `eat` 与有煤+棍 `craft_torch` 响应，但尚不会主动追杀移动动物、主动挖地表煤矿或自动切肉 `equip_meat`）。
-- **给 D 的 DAPG 聚焦建议**：由于 `survive_day` 官方评分与训练奖励表均不依赖狩猎、进食动作或火把，建议 DAPG 将预算集中在 `wood,craft,tools,survive_day` 拉稳主链触发率并消除白天局部发呆，不要把算力分散到 `hunt / eat / torch`；若后续要重点攻克移动目标狩猎，建议在模型侧引入多帧堆叠（`frame_stack`）后再行补训。
-
-### 复现训练命令
-
-```bash
-python scripts/mcrl.py bc \
-  --run runs/bc_v7/bc_v7_h \
-  --demos runs/bc_v7/d1_survive/demo_101_clean.npz \
-          runs/bc_v7/d1_val/demo_105.npz \
-          runs/bc_v7/d1b_nightfall/demo_104.npz \
-          runs/bc_v7/d2_precraft/demo_102.npz \
-          runs/bc_v7/d3_scarce/demo_103.npz \
-          runs/bc_v7/teacher_reverify/demo_21.npz \
-          runs/bc_v4/demo_v4.npz \
-          runs/water_recovery/recovery_train.npz \
-  --arch cnn_v2 --epochs 20 --lr 3e-4 --balance 0.22 \
-  --stuck-dropout 0.75 --chop-boost 1.4 --align-survive-onehot 0.75 \
-  --post-craft-trb-frac 0.15 --post-craft-wander-frac 0.60 \
-  --transition-upsample 4 --focus-vis-select --device cuda --seed 0
-```
-
-## D 的 DAPG 启动参考命令
-
-已在 `mock` 环境下结合 `main` 原版 `mc_rl/ppo.py` 完成 `checkpoints/bc_v7_chop6.pt` 的端到端联调冒烟（含 `critic_warmup`、联合 `bc_loss`、`bc_coef` 衰减与 `last.pt` 重载）。
-
-```bash
-python scripts/mcrl.py ppo \
-  --run runs/dapg_v7 \
-  --init checkpoints/bc_v7_chop6.pt \
-  --pov-size 64 \
-  --tasks wood,craft,tools,survive_day \
-  --train-seeds 1300-1999 \
-  --staged 0 \
-  --task-weights '{"wood":0.2,"craft":0.15,"tools":0.15,"survive_day":0.5}' \
-  --num-envs 4 \
-  --total-steps 100000 \
-  --max-episodes 100 \
-  --critic-warmup 3 \
-  --bc-coef 0.5 \
-  --bc-decay 0.96 \
-  --bc-min 0.02 \
-  --lr 1e-4 \
-  --device cuda
-```
-
-> 建议：正式选定 `best.pt` 后，用 `deterministic=True`（与 `submission.py` 口径一致、关闭 `water_guard`）在独立验证种子复测确认无贪心死循环。
+</details>
