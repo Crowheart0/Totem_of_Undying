@@ -142,6 +142,28 @@ def extract(observation):
                                  "grid_offset": tuple(offset)})
 
 
+# 训练老师按画面分辨率过滤过小的目标。尺寸单位为米。
+ENTITY_VISUAL_SIZE = {
+    "Cow": (0.9, 1.4),
+    "Pig": (0.9, 0.9),
+    "Sheep": (0.9, 1.3),
+    "Chicken": (0.4, 0.7),
+    "Rabbit": (0.4, 0.5),
+}
+DROP_VISUAL_SIZE = (0.30, 0.30)
+MIN_ANIMAL_PX = 3.5
+MIN_DROP_PX = 2.6
+
+
+def estimated_pixel_size(name, distance, pov_size=64, fov_deg=70.0):
+    """按针孔透视估算目标在 pov_size×pov_size 画面中的几何平均像素尺寸。"""
+    dist = max(float(distance), 0.25)
+    w, h = ENTITY_VISUAL_SIZE.get(name, DROP_VISUAL_SIZE if name in MEAT_DROPS else (0.7, 0.9))
+    span = math.sqrt(w * h)
+    denom = 2.0 * dist * math.tan(math.radians(float(fov_deg) * 0.5))
+    return float(pov_size) * span / max(denom, 1e-6)
+
+
 # ---------------------------------------------------------------- MineRL handler（需要 minerl）
 
 
@@ -240,27 +262,176 @@ def _build_handlers():
     return GridCodes, EntityTable, RayObservation
 
 
-def make_privileged_env(world_seed, action_repeat=8, strip_reward=False,
-                        resolution=(64, 64)):
-    """训练环境：标准 SurviveDay 规格 + 三个特权观测。包装器原样复用。"""
-    from survive_day.constants import MAX_EPISODE_STEPS
-    from survive_day.survive_specs import SurviveDayEnvSpec, require_java8
-    from survive_day.wrappers import SurviveDayWrapper
+# ---------------------------------------------------------------- 训练期中段开局配置（反向课程，仅用于特权训练环境）
 
-    require_java8()
+MID_CHAIN_PROFILES = {
+    "hunt": {
+        "inventory": [
+            {"type": "wooden_sword", "quantity": 1},
+            {"type": "wooden_pickaxe", "quantity": 1},
+            {"type": "planks", "quantity": 2},
+            {"type": "stick", "quantity": 2},
+        ],
+        "mock_near_animals": True,
+    },
+    "eat": {
+        "inventory": [
+            {"type": "wooden_sword", "quantity": 1},
+            {"type": "beef", "quantity": 3},
+        ],
+        "food": 12,
+        "food_saturation": 0.0,
+    },
+    "eat_hunt": {
+        "inventory": [
+            {"type": "wooden_sword", "quantity": 1},
+            {"type": "wooden_pickaxe", "quantity": 1},
+        ],
+        "food": 14,
+        "food_saturation": 0.0,
+        "mock_near_animals": True,
+    },
+    "torch": {
+        "inventory": [
+            {"type": "wooden_pickaxe", "quantity": 1},
+            {"type": "stick", "quantity": 4},
+            {"type": "coal", "quantity": 2},
+            {"type": "cobblestone", "quantity": 1},
+            {"type": "dirt", "quantity": 4},
+        ],
+    },
+    "torch_mine": {
+        "inventory": [
+            {"type": "wooden_pickaxe", "quantity": 1},
+            {"type": "stick", "quantity": 4},
+            {"type": "planks", "quantity": 4},
+        ],
+    },
+    "shelter_torch": {
+        "inventory": [
+            {"type": "wooden_pickaxe", "quantity": 1},
+            {"type": "wooden_sword", "quantity": 1},
+            {"type": "dirt", "quantity": 8},
+            {"type": "torch", "quantity": 4},
+            {"type": "beef", "quantity": 2},
+        ],
+        "food": 13,
+        "food_saturation": 0.0,
+        "start_time": 10800,
+    },
+}
+
+_AUTO_TASK_PROFILE = {
+    "hunt": "hunt",
+    "eat": "eat",
+    "torch": "torch",
+    "shelter": "shelter_torch",
+}
+
+
+def resolve_start_profile(profile_spec, task_name=None):
+    """解析训练期中段开局配置：支持 None/'none'、'auto'（按任务匹配）、预置名或自定义 dict。"""
+    if profile_spec is None:
+        return None
+    if isinstance(profile_spec, dict):
+        return dict(profile_spec)
+    key = str(profile_spec).strip()
+    if not key or key.lower() == "none":
+        return None
+    if key.lower() == "auto":
+        mapped = _AUTO_TASK_PROFILE.get(str(task_name or ""))
+        return dict(MID_CHAIN_PROFILES[mapped]) if mapped else None
+    if key not in MID_CHAIN_PROFILES:
+        raise ValueError(f"Unknown start_profile {key!r}; expected 'none', 'auto', or one of {sorted(MID_CHAIN_PROFILES)}")
+    return dict(MID_CHAIN_PROFILES[key])
+
+
+def _build_start_handlers(profile):
+    """将 start_profile 转成 Malmo AgentStart handlers（修补 MineRL 0.4.4 StartingFood XML 拼写 bug）。"""
+    if not profile:
+        return []
+    from minerl.herobraine.hero import handlers
+
+    class _FixedStartingFoodAgentStart(handlers.StartingFoodAgentStart):
+        def xml_template(self) -> str:
+            if self.food_saturation is None:
+                return '<StartingFood food="{{ food }}"/>'
+            return '<StartingFood food="{{ food }}" foodSaturation="{{ food_saturation }}"/>'
+
+    out = []
+    inv = profile.get("inventory")
+    if inv:
+        out.append(handlers.SimpleInventoryAgentStart(list(inv)))
+    if "food" in profile and profile["food"] is not None:
+        sat = profile.get("food_saturation")
+        out.append(_FixedStartingFoodAgentStart(
+            food=int(profile["food"]),
+            food_saturation=None if sat is None else float(sat),
+        ))
+    return out
+
+
+def build_privileged_spec(world_seed, resolution=(64, 64), start_profile=None):
+    """构造训练专用特权 EnvSpec（不启动 Minecraft，便于校验 XML 与按局动态切换 start_profile）。"""
+    from minerl.herobraine.hero import handlers
+    from survive_day.survive_specs import SurviveDayEnvSpec
+
     grid_cls, entity_cls, ray_cls = _build_handlers()
 
     class PrivilegedSurviveDaySpec(SurviveDayEnvSpec):
+        def __init__(self, world_seed, resolution=(64, 64), start_profile=None):
+            self.start_profile = resolve_start_profile(start_profile)
+            super().__init__(world_seed=world_seed, resolution=resolution)
+
         def create_observables(self):
             return super().create_observables() + [grid_cls(), entity_cls(), ray_cls()]
 
-    spec = PrivilegedSurviveDaySpec(world_seed=world_seed, resolution=resolution)
+        def create_agent_start(self):
+            return super().create_agent_start() + _build_start_handlers(self.start_profile)
+
+        def create_server_initial_conditions(self):
+            start_time = int((self.start_profile or {}).get("start_time", 0))
+            if start_time <= 0:
+                return super().create_server_initial_conditions()
+            return [
+                handlers.TimeInitialCondition(allow_passage_of_time=True, start_time=start_time),
+                handlers.WeatherInitialCondition("clear"),
+                handlers.SpawningInitialCondition(allow_spawning=True),
+            ]
+
+    return PrivilegedSurviveDaySpec(world_seed=world_seed, resolution=resolution, start_profile=start_profile)
+
+
+def make_privileged_env(world_seed, action_repeat=8, strip_reward=False,
+                        resolution=(64, 64), start_profile=None):
+    """训练环境：标准 SurviveDay 规格 + 三个特权观测 + 可选中段开局。包装器原样复用。"""
+    from survive_day.constants import MAX_EPISODE_STEPS
+    from survive_day.survive_specs import require_java8
+    from survive_day.wrappers import SurviveDayWrapper
+
+    require_java8()
+    spec = build_privileged_spec(world_seed=world_seed, resolution=resolution, start_profile=start_profile)
     return SurviveDayWrapper(
         spec.make(),
         action_repeat=action_repeat,
         strip_reward=strip_reward,
         max_episode_steps=MAX_EPISODE_STEPS,
     )
+
+
+def set_start_profile(env, profile):
+    """不重启 Minecraft 切换下一局的训练中段开局配置（仅对 PrivilegedSurviveDaySpec 生效）。"""
+    resolved = resolve_start_profile(profile)
+    base = env
+    for _ in range(10):
+        spec = getattr(base, "task", None)
+        if spec is not None and hasattr(spec, "start_profile"):
+            spec.start_profile = resolved
+            return True
+        base = getattr(base, "env", None)
+        if base is None:
+            break
+    return False
 
 
 def set_world_seed(env, seed):

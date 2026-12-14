@@ -46,12 +46,28 @@ MACRO_TABLE = (
     ("place_furnace", "低头放下熔炉"),
     ("smelt_meat", "熔炉旁把生肉烤熟"),
     ("sprint_jump", "疾跑跳跃（快速消耗饥饿值、赶路）"),
+    ("attack_chase", "持剑挥击并顺势贴脸追击"),
 )
+
+# attack_chase 展开模式："forward_both"（攻击拍与松键拍都前进）或 "forward_second"（首拍原地挥击、次拍前进）
+ATTACK_CHASE_STYLE = "forward_both"
+ATTACK_CHASE_STYLES = ("forward_both", "forward_second")
 
 MACROS = tuple(name for name, _ in MACRO_TABLE)
 MACRO_INDEX = {name: index for index, name in enumerate(MACROS)}
 MACRO_DESCRIPTIONS = dict(MACRO_TABLE)
 NUM_MACROS = len(MACROS)
+
+
+def emit_steps(steps, factor):
+    """Repeat movement and camera inputs while sending inventory commands only once."""
+    high_level = ("craft", "equip", "place", "nearbyCraft", "nearbySmelt")
+    out = []
+    for override in steps:
+        out.append(override)
+        for _ in range(factor - 1):
+            out.append({k: v for k, v in override.items() if k not in high_level})
+    return out
 
 
 def _cam(pitch, yaw, repeat):
@@ -97,7 +113,7 @@ def _center_before_dig(state, repeat):
     return [{"sneak": 1, "camera": _cam(0.0, turn, repeat)}, {"sneak": 1, "forward": 1}]
 
 
-def expand(name, state, repeat):
+def expand(name, state, repeat, *, attack_chase_style=None):
     """宏动作 -> 底层动作覆盖列表。每个元素会合进 no_op 再发给环境。"""
     pitch = state["pitch"]
     if name == "noop":
@@ -127,6 +143,14 @@ def expand(name, state, repeat):
     if name == "attack":
         # 打生物要“按下-松开”：一直按住只算一次点击（方块才会持续挖）。按 8 刻、松 8 刻 = 一次满蓄力攻击。
         return [{"attack": 1}, {}]
+    if name == "attack_chase":
+        # 击中动物瞬间动物被击退并受惊逃跑；松键冷却拍（及可选首拍）保持前移贴脸追击。
+        style = ATTACK_CHASE_STYLE if attack_chase_style is None else attack_chase_style
+        if style not in ATTACK_CHASE_STYLES:
+            raise ValueError(f"Unknown attack_chase style {style!r}")
+        if style == "forward_second":
+            return [{"attack": 1}, {"forward": 1}]
+        return [{"attack": 1, "forward": 1}, {"forward": 1}]
     if name == "chop":
         return [{"attack": 1}] * 6
     if name == "use":
@@ -218,4 +242,6 @@ def action_mask(state):
     off("place_furnace", state["furnace"] >= 1)
     fuel = state["planks"] + state["coal"] + state["log"]
     off("smelt_meat", state.get("furnace_near", 0.0) > 0.5 and state["raw_meat"] >= 1 and fuel >= 1)
+    # 追击挥击仅在主手持木剑时开放，避免干扰空手/木镐砍树与挖井；持剑时与原地 attack 及移动动作同由策略选择。
+    off("attack_chase", hand == "wooden_sword")
     return mask

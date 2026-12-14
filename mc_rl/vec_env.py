@@ -30,18 +30,29 @@ def _worker(remote, index, spec):
     from mc_rl.task_env import TaskEnv, make_base_factory
 
     pov_size = spec.get("pov_size", 64)
+    contact_branch = None
+    if spec.get("contact_checkpoint"):
+        import torch
+        from mc_rl.models import load_checkpoint
+        torch.set_num_threads(1)
+        # The parameters used by locate() are frozen throughout joint updates.
+        contact_branch = load_checkpoint(spec["contact_checkpoint"])[0].hunt_branch.eval()
     factory = make_base_factory(
         spec.get("kind", "minerl"),
         privileged=spec.get("privileged", True),
-        action_repeat=spec.get("action_repeat", 8),
+        action_repeat=1 if contact_branch is not None else spec.get("action_repeat", 8),
         resolution=(pov_size, pov_size),
         **spec.get("mock_kwargs", {}),
     )
     expert_kwargs = dict(spec.get("expert_kwargs") or {})
+    expert_kwargs.setdefault("pov_size", pov_size)
     expert = Expert(seed=1000 + index, **expert_kwargs) if spec.get("expert", True) else None
     env = TaskEnv(factory, action_repeat=spec.get("action_repeat", 8),
                   record=False, expert=expert, record_every=spec.get("record_every", 2),
-                  pov_size=pov_size)
+                  pov_size=pov_size, frame_stack=spec.get("frame_stack", 1),
+                  frame_stack_meta=spec.get("frame_stack_meta", True),
+                  start_profile=spec.get("start_profile"), contact_branch=contact_branch)
+    collect_meta = bool(spec.get("collect_meta", False))
     record_next = False
     current = None
     last_obs = None  # 最近一次正常的观测：Minecraft 崩溃时当作截断，用它自举价值
@@ -69,7 +80,11 @@ def _worker(remote, index, spec):
             task, seed, record_next = data
             obs = safe_reset(task, seed)
             last_obs = obs
-            remote.send((obs, env.expert_action()))
+            exp_act = env.expert_action(invalid_as_none=True)
+            if collect_meta:
+                remote.send((obs, exp_act, env.step_meta()))
+            else:
+                remote.send((obs, exp_act))
         elif cmd == "step":
             action, next_task, next_seed, next_record = data
             try:
@@ -92,7 +107,9 @@ def _worker(remote, index, spec):
                 obs = safe_reset(next_task, next_seed)
 
             last_obs = obs
-            remote.send((obs, float(reward), bool(done), info, env.expert_action()))
+            if collect_meta:
+                info["next_meta"] = env.step_meta()
+            remote.send((obs, float(reward), bool(done), info, env.expert_action(invalid_as_none=True)))
         elif cmd == "close":
             env.close()
             remote.close()
@@ -106,6 +123,7 @@ class SubprocVecEnv:
         ctx = mp.get_context("spawn")
         self.num_envs = num_envs
         self.remotes, self.processes = [], []
+        self.last_meta = None
         for index in range(num_envs):
             parent, child = ctx.Pipe()
             proc = ctx.Process(target=_worker, args=(child, index, spec), daemon=True)
@@ -121,6 +139,10 @@ class SubprocVecEnv:
         for remote, task, seed, rec in zip(self.remotes, tasks, seeds, records):
             remote.send(("reset", (task, seed, rec)))
         results = [remote.recv() for remote in self.remotes]
+        if results and len(results[0]) >= 3:
+            self.last_meta = [r[2] for r in results]
+        else:
+            self.last_meta = None
         return [r[0] for r in results], np.array([r[1] for r in results])
 
     def step(self, actions, next_tasks, next_seeds, next_records):
