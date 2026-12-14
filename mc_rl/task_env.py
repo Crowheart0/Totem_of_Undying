@@ -9,7 +9,7 @@ import numpy as np
 
 from mc_rl.features import EpisodeMemory, FrameStacker, pov_array, snapshot, stacked_vector_size, vector_size, vectorize
 from mc_rl.macros import MACROS, NUM_MACROS, action_mask, emit_steps, expand
-from mc_rl.privileged import compute_aux_targets, extract, resolve_start_profile
+from mc_rl.privileged import extract, resolve_start_profile
 from mc_rl.tasks import TASK_INDEX, TASKS, TaskTracker, classify_death, get_task
 from survive_day.constants import MAX_EPISODE_STEPS
 
@@ -124,10 +124,8 @@ class TaskEnv:
             "mask": action_mask(self.state),
         }
 
-    def aux_targets(self):
-        return compute_aux_targets(self.state, self.priv, pov_size=self.pov_size)
-
     def step_meta(self):
+        """示范序列对齐所需的决策编号、游戏刻和标准观测视角。"""
         return {
             "decision_index": int(self.mem.decisions),
             "tick": int(self.mem.ticks),

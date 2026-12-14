@@ -36,7 +36,7 @@ def _display_env(args):
     return ensure_display()
 
 
-def _vec(args, expert=True, collect_aux=False, frame_stack=1, frame_stack_meta=True, contact_checkpoint=None,
+def _vec(args, expert=True, collect_meta=False, frame_stack=1, frame_stack_meta=True, contact_checkpoint=None,
          teacher_eat_below=None):
     from mc_rl.vec_env import SubprocVecEnv
 
@@ -47,7 +47,7 @@ def _vec(args, expert=True, collect_aux=False, frame_stack=1, frame_stack_meta=T
         "kind": args.env,
         "privileged": True,
         "expert": expert,
-        "collect_aux": bool(collect_aux),
+        "collect_meta": bool(collect_meta),
         "contact_checkpoint": contact_checkpoint,
         "action_repeat": args.action_repeat,
         "display": os.environ.get("DISPLAY"),
@@ -120,7 +120,7 @@ def cmd_demo(args):
         raise ValueError("--fixed-tasks must assign exactly one task per environment")
     _display_env(args)
     log = _log_to(args.run)
-    vec = _vec(args, collect_aux=True)
+    vec = _vec(args, collect_meta=True)
     try:
         weights = json.loads(args.task_weights) if args.task_weights else None
         _, episodes = collect(vec, None, args.steps, args.tasks.split(","), parse_seeds(args.train_seeds),
@@ -184,7 +184,6 @@ def cmd_bc(args):
                               post_craft_trb_frac=args.post_craft_trb_frac,
                               post_craft_wander_frac=args.post_craft_wander_frac,
                               transition_upsample=args.transition_upsample,
-                              aux_coef=args.aux_coef,
                               hunt_engage_upsample=args.hunt_engage_upsample,
                               coord_conv=args.coord_conv,
                               frame_stack=args.frame_stack,
@@ -230,7 +229,7 @@ def cmd_dagger(args):
                             pov_size=args.pov_size or 64, frame_stack=args.frame_stack,
                             coord_conv=args.coord_conv, frame_stack_meta=frame_stack_meta,
                             gru_hidden=gru_hidden).to(device)
-    vec = _vec(args, collect_aux=True, frame_stack=int(getattr(model, "frame_stack", 1)),
+    vec = _vec(args, collect_meta=True, frame_stack=int(getattr(model, "frame_stack", 1)),
                frame_stack_meta=bool(getattr(model, "frame_stack_meta", True)))
     try:
         run_dagger(vec, model, args.rounds, args.steps, args.tasks.split(","), parse_seeds(args.train_seeds),
@@ -245,7 +244,7 @@ def cmd_dagger(args):
                    post_craft_trb_frac=args.post_craft_trb_frac,
                    post_craft_wander_frac=args.post_craft_wander_frac,
                    transition_upsample=args.transition_upsample,
-                   aux_coef=args.aux_coef, hunt_engage_upsample=args.hunt_engage_upsample,
+                   hunt_engage_upsample=args.hunt_engage_upsample,
                    drop_dry_stuck_fj=args.drop_dry_stuck_fj,
                    seq_len=args.seq_len, ensure_rare_val=args.ensure_rare_val)
     finally:
@@ -451,9 +450,9 @@ def main(argv=None):
     p.add_argument("--drop-tasks", help="逗号分隔的任务名")
     p.add_argument("--drop-day-from", nargs="*", help="这些示范文件里剔除干燥白天段（仅留低氧与入夜）")
     p.add_argument("--drop-post-craft-from", nargs="*", help="这些示范文件里剔除工具完成后的旧白天狩猎/漫游段")
-    p.add_argument("--drop-val-from", nargs="*", help="这些示范文件里剔除验证桶样本（seed % 20 == 1）")
-    p.add_argument("--aux-coef", type=float, default=0.0, help="训练期辅助视觉检测头损失权重（如 1.0）")
-    p.add_argument("--hunt-engage-upsample", type=int, default=1, help="视野内出现动物/肉或出剑攻击帧的上采样倍数")
+    p.add_argument("--drop-val-from", nargs="*", help="这些示范文件里剔除验证桶样本（seed %% 20 == 1）")
+    p.add_argument("--hunt-engage-upsample", type=int, default=1,
+                   help="教师示范中 attack 和 attack_chase 动作的上采样倍数")
     p.add_argument("--coord-conv", action="store_true", help="在 PovEncoderV2 启用 CoordConv 坐标通道")
     p.add_argument("--frame-stack", type=int, default=1, help="多帧堆叠窗口长度（1=单帧，3=连续 3 决策帧）")
     p.add_argument("--no-frame-meta", action="store_true", help="仅堆叠 POV 像素帧，不拼接 Δtick/Δyaw/Δpitch 元数据，防止动作惯性泄露")
@@ -493,8 +492,8 @@ def main(argv=None):
     p.add_argument("--post-craft-trb-frac", type=float, default=None)
     p.add_argument("--post-craft-wander-frac", type=float, default=None)
     p.add_argument("--transition-upsample", type=int, default=1)
-    p.add_argument("--aux-coef", type=float, default=0.0)
-    p.add_argument("--hunt-engage-upsample", type=int, default=1)
+    p.add_argument("--hunt-engage-upsample", type=int, default=1,
+                   help="教师示范中 attack 和 attack_chase 动作的上采样倍数")
     p.add_argument("--coord-conv", action="store_true")
     p.add_argument("--frame-stack", type=int, default=1)
     p.add_argument("--no-frame-meta", action="store_true")

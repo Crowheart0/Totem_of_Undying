@@ -52,14 +52,10 @@ def _worker(remote, index, spec):
                   pov_size=pov_size, frame_stack=spec.get("frame_stack", 1),
                   frame_stack_meta=spec.get("frame_stack_meta", True),
                   start_profile=spec.get("start_profile"), contact_branch=contact_branch)
-    collect_aux = bool(spec.get("collect_aux", False))
+    collect_meta = bool(spec.get("collect_meta", False))
     record_next = False
     current = None
     last_obs = None  # 最近一次正常的观测：Minecraft 崩溃时当作截断，用它自举价值
-
-    def _aux_payload():
-        aux_t, aux_v = env.aux_targets()
-        return {"aux_target": aux_t, "aux_valid": aux_v, "meta": env.step_meta()}
 
     def safe_reset(task, seed):
         nonlocal current
@@ -85,8 +81,8 @@ def _worker(remote, index, spec):
             obs = safe_reset(task, seed)
             last_obs = obs
             exp_act = env.expert_action(invalid_as_none=True)
-            if collect_aux:
-                remote.send((obs, exp_act, _aux_payload()))
+            if collect_meta:
+                remote.send((obs, exp_act, env.step_meta()))
             else:
                 remote.send((obs, exp_act))
         elif cmd == "step":
@@ -111,8 +107,8 @@ def _worker(remote, index, spec):
                 obs = safe_reset(next_task, next_seed)
 
             last_obs = obs
-            if collect_aux:
-                info["next_aux"] = _aux_payload()
+            if collect_meta:
+                info["next_meta"] = env.step_meta()
             remote.send((obs, float(reward), bool(done), info, env.expert_action(invalid_as_none=True)))
         elif cmd == "close":
             env.close()
@@ -127,7 +123,7 @@ class SubprocVecEnv:
         ctx = mp.get_context("spawn")
         self.num_envs = num_envs
         self.remotes, self.processes = [], []
-        self.last_aux = None
+        self.last_meta = None
         for index in range(num_envs):
             parent, child = ctx.Pipe()
             proc = ctx.Process(target=_worker, args=(child, index, spec), daemon=True)
@@ -144,9 +140,9 @@ class SubprocVecEnv:
             remote.send(("reset", (task, seed, rec)))
         results = [remote.recv() for remote in self.remotes]
         if results and len(results[0]) >= 3:
-            self.last_aux = [r[2] for r in results]
+            self.last_meta = [r[2] for r in results]
         else:
-            self.last_aux = None
+            self.last_meta = None
         return [r[0] for r in results], np.array([r[1] for r in results])
 
     def step(self, actions, next_tasks, next_seeds, next_records):

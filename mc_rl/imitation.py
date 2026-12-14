@@ -1,7 +1,7 @@
 """模仿学习：专家示范采集、行为克隆（BC）和 DAgger。
 
-示范只存学生能看到的东西（vec、pov、mask）和专家标签。DAgger 第 k 轮以概率 beta
-让专家执行、否则让学生执行，但所有状态都用专家打标签，修正学生自己走偏后的分布。
+示范包含标准观测、教师动作和序列对齐所需的元数据。
+DAgger 第 k 轮以概率 beta 让教师执行，否则让学生执行。两种情况都由教师标注动作。
 """
 
 import json
@@ -19,6 +19,9 @@ from mc_rl.ppo import Curriculum, parse_seeds
 from mc_rl.render import save_replay
 from mc_rl.task_env import as_batch
 from mc_rl.tasks import TASKS
+
+DEMO_FIELDS = ("vec", "pov", "mask", "labels")
+SEQUENCE_FIELDS = ("episode_id", "decision_index", "tick", "yaw", "pitch", "executed_macro")
 
 # 关键技能动作：选模时按宏平均召回率计分，避免被高频 forward / sneak 或单一稀有类绑架。
 SKILL_MACROS = (
@@ -256,9 +259,8 @@ def collect(vec, policy, steps, tasks, seeds, beta=1.0, device="cpu", seed=0, ou
     obs_list, labels = vec.reset(cur_tasks, current_seeds, records)
     obs_list = list(obs_list)
     labels = list(labels)
-    raw_aux = getattr(vec, "last_aux", None)
-    aux_list = list(raw_aux) if raw_aux is not None else [None] * n_env
-    has_aux = any(a is not None for a in aux_list)
+    initial_meta = getattr(vec, "last_meta", None)
+    step_meta = list(initial_meta) if initial_meta is not None else None
     ep_ids = list(range(n_env))
     next_ep_id = n_env
     data = defaultdict(list)
@@ -307,22 +309,14 @@ def collect(vec, policy, steps, tasks, seeds, beta=1.0, device="cpu", seed=0, ou
                 sink["mask"].append(batch["mask"][j])
                 sink["labels"].append(lab[j])
                 sink["groups"].append(current_seeds[i])
-                if has_aux:
-                    ax = aux_list[i]
-                    meta = (ax or {}).get("meta") or {}
+                if step_meta is not None:
+                    meta = step_meta[i]
                     sink["episode_id"].append(np.int64(ep_ids[i]))
-                    sink["decision_index"].append(np.int32(meta.get("decision_index", -1)))
-                    sink["tick"].append(np.int32(meta.get("tick", 0)))
-                    sink["yaw"].append(np.float32(meta.get("yaw", 0.0)))
-                    sink["pitch"].append(np.float32(meta.get("pitch", 0.0)))
+                    sink["decision_index"].append(np.int32(meta["decision_index"]))
+                    sink["tick"].append(np.int32(meta["tick"]))
+                    sink["yaw"].append(np.float32(meta["yaw"]))
+                    sink["pitch"].append(np.float32(meta["pitch"]))
                     sink["executed_macro"].append(np.int16(exec_actions[j]))
-                    if ax is not None:
-                        sink["aux_target"].append(ax["aux_target"])
-                        sink["aux_valid"].append(ax["aux_valid"])
-                    else:
-                        from mc_rl.privileged import AUX_NUM_CLASSES, AUX_NUM_FIELDS
-                        sink["aux_target"].append(np.zeros((AUX_NUM_CLASSES, AUX_NUM_FIELDS), dtype=np.float32))
-                        sink["aux_valid"].append(np.zeros((AUX_NUM_CLASSES, AUX_NUM_FIELDS), dtype=np.float32))
             if i not in next_seeds:
                 next_seeds[i] = next_unique_seed(exclude=current_seeds)
             next_task = per_env_tasks[i] if per_env_tasks is not None else curriculum.sample()
@@ -348,8 +342,8 @@ def collect(vec, policy, steps, tasks, seeds, beta=1.0, device="cpu", seed=0, ou
             counts[i] += 1
             total += 1
             obs_list[i], labels[i] = obs, label
-            if "next_aux" in info:
-                aux_list[i] = info["next_aux"]
+            if step_meta is not None:
+                step_meta[i] = info["next_meta"]
             if done:
                 if use_gru:
                     policy_hx[:, i] = 0.0
@@ -410,7 +404,6 @@ def load_demos(paths, drop_tasks=(), drop_from=(), drop_day_from=(), drop_post_c
         LOW_AIR_COL, SHELTER_COL, VECTOR_INVENTORY_ITEMS, VECTOR_NAMES, core_vector_size, task_of_vectors, vector_size,
     )
     from mc_rl.macros import NUM_MACROS
-    from mc_rl.privileged import AUX_NUM_CLASSES, AUX_NUM_FIELDS
     from mc_rl.tasks import TASK_INDEX
     from survive_day.constants import MAX_EPISODE_STEPS
 
@@ -432,7 +425,6 @@ def load_demos(paths, drop_tasks=(), drop_from=(), drop_day_from=(), drop_post_c
     parts = defaultdict(list)
     paths = list(dict.fromkeys(os.path.abspath(p) for p in paths))
     grouped = True
-    any_aux = False
     any_seq = False
     ep_offset = 0
     for path in paths:
@@ -467,19 +459,13 @@ def load_demos(paths, drop_tasks=(), drop_from=(), drop_day_from=(), drop_post_c
             if not keep.any():
                 continue
             k_n = int(keep.sum())
-            for key in ("vec", "pov", "mask", "labels"):
+            # 只读标准观测、教师动作和序列元数据，忽略旧实验文件里的额外列。
+            for key in DEMO_FIELDS:
                 parts[key].append(data[key][keep])
             if "groups" in data:
                 parts["groups"].append(data["groups"][keep])
             else:
                 grouped = False
-            if "aux_target" in data and "aux_valid" in data:
-                any_aux = True
-                parts["aux_target"].append(data["aux_target"][keep].astype(np.float32))
-                parts["aux_valid"].append(data["aux_valid"][keep].astype(np.float32))
-            else:
-                parts["aux_target"].append(np.zeros((k_n, AUX_NUM_CLASSES, AUX_NUM_FIELDS), dtype=np.float32))
-                parts["aux_valid"].append(np.zeros((k_n, AUX_NUM_CLASSES, AUX_NUM_FIELDS), dtype=np.float32))
             if "episode_id" in data and "decision_index" in data:
                 any_seq = True
                 ep_cur = data["episode_id"][keep].astype(np.int64)
@@ -553,11 +539,8 @@ def load_demos(paths, drop_tasks=(), drop_from=(), drop_day_from=(), drop_post_c
                      if a.shape[1] < width["mask"] else a for a in parts["mask"]]
     if not grouped:
         parts.pop("groups", None)
-    if not any_aux:
-        parts.pop("aux_target", None)
-        parts.pop("aux_valid", None)
     if not any_seq:
-        for k in ("episode_id", "decision_index", "tick", "yaw", "pitch", "executed_macro"):
+        for k in SEQUENCE_FIELDS:
             parts.pop(k, None)
     shapes = {a.shape[1:] for a in parts["pov"]}
     if len(shapes) > 1:
@@ -859,7 +842,7 @@ def _augment_wood_tools(vec, mask, labels, rng):
     labels[(first & ~after) | (ready & (labels == eq))] = cp
 
 
-def _augment_scarce_skills(obs, labels_np, rng, device, aux_target=None, aux_valid=None,
+def _augment_scarce_skills(obs, labels_np, rng, device,
                            return_modified=False, enable_no_progress_aug=True, wood_tools=False,
                            recovery_mask=None):
     """基于专家精确规则的稀缺技能反事实增强（仅用于训练小批次）。
@@ -979,10 +962,6 @@ def _augment_scarce_skills(obs, labels_np, rng, device, aux_target=None, aux_val
             dry & (vec_np[:, 68] < 0.5) & (~np.isin(lbl_out, np_protect_ids))
             & (~aug_eat) & (~aug_place_retry) & (~aug_torch_retry) & (~aug_pick_priority)
         )
-        if aux_target is not None and aux_valid is not None and len(aux_target) == n:
-            # 准星正命中动物时保留正常出剑节奏，不打断近距连击
-            ray_ani = (aux_valid[:, 1, 1] > 0.5) & (aux_target[:, 1, 1] > 0.5)
-            day_np_ok &= ~ray_ani
         prone = np.isin(lbl_out, deadlock_prone_ids)
         u_np = rng.random(n)
         # 保持轻量比例（对死锁高发动作适度破僵，对正常前进更克制），并加强低无进展对比锚点以稳住正常白天 day_trb
@@ -1148,24 +1127,6 @@ def _augment_scarce_skills(obs, labels_np, rng, device, aux_target=None, aux_val
     return (lbl_out, modified) if return_modified else lbl_out
 
 
-def _compute_aux_loss(aux_logits, aux_target, aux_valid):
-    """计算训练期辅助视觉损失：visible BCE + ray_hit BCE + rel_yaw SmoothL1 + rel_pitch SmoothL1。"""
-    pred = aux_logits.view(-1, aux_target.shape[1], aux_target.shape[2])
-    total = torch.zeros((), device=pred.device, dtype=pred.dtype)
-    weights = (0.10, 0.10, 0.05, 0.05)
-    for col, w in enumerate(weights):
-        m = aux_valid[:, :, col] > 0.5
-        if not m.any():
-            continue
-        p = pred[:, :, col][m]
-        t = aux_target[:, :, col][m]
-        if col < 2:
-            total = total + w * F.binary_cross_entropy_with_logits(p, t)
-        else:
-            total = total + w * F.smooth_l1_loss(p, t)
-    return total
-
-
 RARE_VAL_MACROS = ("attack", "attack_chase", "equip_meat", "eat", "craft_torch", "place_torch")
 
 
@@ -1175,25 +1136,26 @@ def train_bc(data, model=None, arch="cnn", epochs=20, batch_size=256, lr=3e-4, d
              chop_boost=1.0, attack_boost=1.0, trb_weight=1.0, craft_planks_weight=1.0,
              focus_vis_select=False, align_survive_onehot=0.0,
              post_craft_trb_frac=None, post_craft_wander_frac=None, transition_upsample=1,
-             aux_coef=0.0, hunt_engage_upsample=1, coord_conv=False, frame_stack=1,
+             hunt_engage_upsample=1, coord_conv=False, frame_stack=1,
              frame_stack_meta=True, gru_hidden=0, seq_len=8, ensure_rare_val=False,
              no_progress_aug=True, wood_tools=False):
     """带类别重加权的交叉熵。balance=0 不加权，1 完全按类别频率倒数加权。
 
     训练侧加入 AdamW 权重衰减、余弦退火、轻度亮度/对比度增强、冗余 sneak/漫游降采样、
-    稀缺关键转场与狩猎交战上采样、训练期辅助视觉检测头、多帧动态堆叠（可选关闭 Δyaw 元数据）、
+    稀缺关键转场与教师攻击动作上采样、多帧动态堆叠（可选关闭 Δyaw 元数据）、
     残差 GRU 序列训练、反事实增强样本权重中和、稀缺技能分层验证保障及条件化 survive_day one-hot 对齐。
     """
     from mc_rl.features import (
         EXTRA_NAMES, VECTOR_INVENTORY_ITEMS, VECTOR_NAMES, core_vector_size,
         stacked_vector_size, task_of_vectors, vector_size,
     )
-    from mc_rl.privileged import AUX_NUM_CLASSES, AUX_NUM_FIELDS
     from mc_rl.tasks import EXTENSION_TASKS, TASK_INDEX
     from survive_day.constants import MAX_EPISODE_STEPS
 
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
+    # 直接传入内存中的示范时也只接收同一组字段。
+    data = {k: data[k] for k in DEMO_FIELDS + ("groups",) + SEQUENCE_FIELDS if k in data}
     keep = data["labels"] >= 0
     keep &= data["labels"] < NUM_MACROS
     keep &= data["mask"][np.arange(len(keep)), data["labels"].clip(0, NUM_MACROS - 1)]
@@ -1330,14 +1292,9 @@ def train_bc(data, model=None, arch="cnn", epochs=20, batch_size=256, lr=3e-4, d
             extra = np.tile(trans_idx, int(transition_upsample) - 1)
             train_idx = np.concatenate([train_idx, extra])
 
-    # 仅在训练集上对“视野内有可视动物/掉落肉”或实际出剑攻击的交战帧精准上采样（不放大无动物漫游帧）。
+    # 只按教师示范动作上采样，保留原始验证分布。
     if hunt_engage_upsample and int(hunt_engage_upsample) > 1:
-        tr_lbl = data["labels"][train_idx]
-        engage = (tr_lbl == MACRO_INDEX["attack"]) | (tr_lbl == MACRO_INDEX["attack_chase"])
-        if "aux_target" in data and "aux_valid" in data:
-            at = data["aux_target"][train_idx]
-            av = data["aux_valid"][train_idx]
-            engage |= ((av[:, 1, 0] > 0.5) & (at[:, 1, 0] > 0.5)) | ((av[:, 2, 0] > 0.5) & (at[:, 2, 0] > 0.5))
+        engage = np.isin(data["labels"][train_idx], [MACRO_INDEX["attack"], MACRO_INDEX["attack_chase"]])
         eng_idx = train_idx[engage]
         if len(eng_idx) > 0:
             train_idx = np.concatenate([train_idx, np.tile(eng_idx, int(hunt_engage_upsample) - 1)])
@@ -1370,23 +1327,12 @@ def train_bc(data, model=None, arch="cnn", epochs=20, batch_size=256, lr=3e-4, d
     data_tasks = task_of_vectors(data["vec"]) if align_survive_onehot > 0.0 else None
     align_eligible = survive_align_eligible(data["vec"], data["labels"], tasks=data_tasks) if align_survive_onehot > 0.0 else None
 
-    use_aux = (
-        float(aux_coef) > 0.0
-        and model.pov is not None
-        and "aux_target" in data
-        and "aux_valid" in data
-        and float(data["aux_valid"].sum()) > 0.0
-    )
-    aux_head = torch.nn.Linear(model.hidden, AUX_NUM_CLASSES * AUX_NUM_FIELDS).to(device) if use_aux else None
-    params = list(model.parameters()) + (list(aux_head.parameters()) if aux_head is not None else [])
-    optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(epochs, 1), eta_min=lr * 0.1)
     history = []
     best_key, best_state = (-1.0, float("-inf")), None
     for epoch in range(epochs):
         model.train()
-        if aux_head is not None:
-            aux_head.train()
         rng.shuffle(train_idx)
         losses = []
         for start in range(0, len(train_idx), batch_size):
@@ -1432,8 +1378,6 @@ def train_bc(data, model=None, arch="cnn", epochs=20, batch_size=256, lr=3e-4, d
                 _augment_night_inventory(step_obs, data["vec"][mb], mb_labels, rng, device)
                 mb_labels, modified_aug = _augment_scarce_skills(
                     step_obs, mb_labels, rng, device,
-                    aux_target=data["aux_target"][mb] if use_aux else None,
-                    aux_valid=data["aux_valid"][mb] if use_aux else None,
                     return_modified=True,
                     enable_no_progress_aug=no_progress_aug,
                     wood_tools=wood_tools, recovery_mask=recovery,
@@ -1457,24 +1401,17 @@ def train_bc(data, model=None, arch="cnn", epochs=20, batch_size=256, lr=3e-4, d
                 sample_w[mod_t] = torch.minimum(sample_w[mod_t], torch.ones_like(sample_w[mod_t]))
                 if wood_tools:
                     sample_w[torch.as_tensor(recovery, device=device)] = 1.0
-            mb_aux_t = torch.as_tensor(data["aux_target"][mb], dtype=torch.float32, device=device) if use_aux else None
-            mb_aux_v = torch.as_tensor(data["aux_valid"][mb], dtype=torch.float32, device=device) if use_aux else None
             losses.append(bc_step(model, optimizer, obs, labels, class_w,
-                                  aux_head=aux_head, aux_target=mb_aux_t, aux_valid=mb_aux_v, aux_coef=aux_coef,
                                   sample_w=sample_w, seq_valid=seq_valid))
         scheduler.step()
-        acc = evaluate_bc(model, data, val_idx, device, aux_head=aux_head, frame_stack=eff_fs,
+        acc = evaluate_bc(model, data, val_idx, device, frame_stack=eff_fs,
                           prev_chain=prev_chain, frame_stack_meta=eff_meta,
                           seq_len=eff_seq, seq_chain=seq_chain)
         history.append({"epoch": epoch + 1, "loss": float(np.mean(losses)), "split": split,
                         "train_samples": len(train_idx), "val_samples": len(val_idx), **acc})
-        aux_str = ""
-        if "val_aux_vis_acc" in acc:
-            aux_str = (f" | aux_vis {acc['val_aux_vis_acc']:.3f} aux_ray {acc['val_aux_ray_acc']:.3f} "
-                       f"yaw_mae {acc['val_aux_yaw_deg']:.1f}°")
         log_fn(f"  BC epoch {epoch + 1:3d} loss {np.mean(losses):.3f} val_loss {acc['val_loss']:.3f} "
                f"val_acc {acc['val_acc']:.3f} skill_acc {acc['val_skill_acc']:.3f} "
-               f"vis_acc {acc['val_vis_skill_acc']:.3f} rare_acc {acc['val_rare_acc']:.3f}{aux_str}")
+               f"vis_acc {acc['val_vis_skill_acc']:.3f} rare_acc {acc['val_rare_acc']:.3f}")
         # 总体准确率与关键技能宏平均召回率共同选模，并列时取更低的验证交叉熵
         if focus_vis_select:
             score = 0.35 * acc["val_acc"] + 0.35 * acc["val_skill_acc"] + 0.30 * acc["val_vis_skill_acc"]
@@ -1504,42 +1441,28 @@ def train_bc(data, model=None, arch="cnn", epochs=20, batch_size=256, lr=3e-4, d
 
 
 def bc_step(model, optimizer, obs, labels, class_w, max_grad_norm=1.0,
-            aux_head=None, aux_target=None, aux_valid=None, aux_coef=0.0,
             sample_w=None, seq_valid=None):
-    """行为克隆的一步：带类别/样本权重的交叉熵（可选叠加训练期辅助视觉损失与 GRU 序列前向），梯度裁剪，返回损失值。"""
+    """用教师动作做加权交叉熵更新，支持单帧和 GRU 序列。"""
     optimizer.zero_grad()
-    is_seq = obs["vec"].ndim == 3
-    need_aux = aux_head is not None and aux_target is not None and aux_valid is not None and float(aux_coef) > 0.0
-    if is_seq:
-        logits, _, pov_feat, _ = model.forward_seq(obs, seq_valid=seq_valid, return_pov=True)
-    elif need_aux:
-        logits, _, pov_feat = model.forward_with_pov(obs)
+    if obs["vec"].ndim == 3:
+        logits, _, _ = model.forward_seq(obs, seq_valid=seq_valid)
     else:
         logits, _ = model(obs)
-        pov_feat = None
     if sample_w is not None:
         per_sample = F.cross_entropy(logits, labels, reduction="none")
         loss = (per_sample * sample_w).sum() / sample_w.sum().clamp_min(1e-8)
     else:
         loss = F.cross_entropy(logits, labels, weight=class_w)
-    if need_aux:
-        if pov_feat is not None:
-            loss = loss + float(aux_coef) * _compute_aux_loss(aux_head(pov_feat), aux_target, aux_valid)
-        params = list(model.parameters()) + list(aux_head.parameters())
-    else:
-        params = list(model.parameters())
     loss.backward()
-    torch.nn.utils.clip_grad_norm_(params, max_grad_norm)
+    torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
     optimizer.step()
     return loss.item()
 
 
 @torch.no_grad()
-def evaluate_bc(model, data, idx, device, batch_size=1024, aux_head=None, frame_stack=None, prev_chain=None,
+def evaluate_bc(model, data, idx, device, batch_size=1024, frame_stack=None, prev_chain=None,
                 frame_stack_meta=None, seq_len=8, seq_chain=None):
     model.eval()
-    if aux_head is not None:
-        aux_head.eval()
     fs = max(1, int(getattr(model, "frame_stack", 1) if frame_stack is None else frame_stack))
     include_meta = bool(getattr(model, "frame_stack_meta", True) if frame_stack_meta is None else frame_stack_meta)
     use_gru = getattr(model, "gru_hidden", 0) > 0
@@ -1548,31 +1471,20 @@ def evaluate_bc(model, data, idx, device, batch_size=1024, aux_head=None, frame_
     if use_gru and seq_chain is None:
         seq_chain = _build_prev_links(data, max(2, int(seq_len)))
     preds = []
-    aux_preds = []
     loss_sum = 0.0
-    eval_aux = aux_head is not None and "aux_target" in data and "aux_valid" in data
     for start in range(0, len(idx), batch_size):
         mb = idx[start:start + batch_size]
         target = torch.as_tensor(data["labels"][mb], device=device)
         if use_gru and seq_chain is not None:
             obs, seq_valid = _gather_seq_obs(data, mb, max(2, int(seq_len)), seq_chain, fs, prev_chain, device,
                                              include_meta=include_meta)
-            logits, _, pov_feat, _ = model.forward_seq(obs, seq_valid=seq_valid, return_pov=True)
-            if eval_aux and pov_feat is not None:
-                aux_preds.append(aux_head(pov_feat).view(-1, data["aux_target"].shape[1], data["aux_target"].shape[2]).cpu().numpy())
+            logits, _, _ = model.forward_seq(obs, seq_valid=seq_valid)
         else:
             obs = _gather_obs(data, mb, fs, prev_chain, device, include_meta=include_meta)
-            if eval_aux:
-                logits, _, pov_feat = model.forward_with_pov(obs)
-                if pov_feat is not None:
-                    aux_preds.append(aux_head(pov_feat).view(-1, data["aux_target"].shape[1], data["aux_target"].shape[2]).cpu().numpy())
-            else:
-                logits, _ = model(obs)
+            logits, _ = model(obs)
         loss_sum += float(F.cross_entropy(logits, target, reduction="sum").item())
         preds.append(logits.argmax(-1).cpu().numpy())
     model.train()
-    if aux_head is not None:
-        aux_head.train()
     pred = np.concatenate(preds) if preds else np.zeros(0, dtype=np.int64)
     labels = data["labels"][idx]
     counts = np.bincount(data["labels"], minlength=NUM_MACROS)
@@ -1605,22 +1517,6 @@ def evaluate_bc(model, data, idx, device, batch_size=1024, aux_head=None, frame_
         "val_loss": float(loss_sum / max(len(labels), 1)),
         "per_class": per_class,
     }
-    if eval_aux and aux_preds:
-        ap = np.concatenate(aux_preds, axis=0)
-        at = data["aux_target"][idx]
-        av = data["aux_valid"][idx]
-        vm = av[:, :, 0] > 0.5
-        rm = av[:, :, 1] > 0.5
-        ym = av[:, :, 2] > 0.5
-        pm = av[:, :, 3] > 0.5
-        if vm.any():
-            out["val_aux_vis_acc"] = float(((ap[:, :, 0][vm] > 0.0) == (at[:, :, 0][vm] > 0.5)).mean())
-        if rm.any():
-            out["val_aux_ray_acc"] = float(((ap[:, :, 1][rm] > 0.0) == (at[:, :, 1][rm] > 0.5)).mean())
-        if ym.any():
-            out["val_aux_yaw_deg"] = float(np.abs(ap[:, :, 2][ym] - at[:, :, 2][ym]).mean() * 180.0)
-        if pm.any():
-            out["val_aux_pitch_deg"] = float(np.abs(ap[:, :, 3][pm] - at[:, :, 3][pm]).mean() * 90.0)
     return out
 
 
@@ -1724,7 +1620,7 @@ def diagnose_bc_policy(model, data, idx, device, batch_size=1024, frame_stack=No
         if use_gru and seq_chain is not None:
             obs, seq_valid = _gather_seq_obs(data, mb, max(2, int(seq_len)), seq_chain, fs, prev_chain, device,
                                              include_meta=include_meta)
-            logits, _, _ = model.forward_seq(obs, seq_valid=seq_valid, return_pov=False)
+            logits, _, _ = model.forward_seq(obs, seq_valid=seq_valid)
         else:
             obs = _gather_obs(data, mb, fs, prev_chain, device, include_meta=include_meta)
             logits, _ = model(obs)
@@ -1771,7 +1667,7 @@ def run_dagger(vec, model, rounds, steps, tasks, seeds, run_dir, device="cuda", 
                balance=0.4, stuck_dropout=0.0, trb_cap=None, chop_boost=1.0, attack_boost=1.0,
                trb_weight=1.0, craft_planks_weight=1.0, filter_student_trb=False, focus_vis_select=False,
                align_survive_onehot=0.0, only_success=False, post_craft_trb_frac=None,
-               post_craft_wander_frac=None, transition_upsample=1, aux_coef=0.0,
+               post_craft_wander_frac=None, transition_upsample=1,
                hunt_engage_upsample=1, drop_dry_stuck_fj=False, seq_len=8, ensure_rare_val=False):
     """第 0 轮按 beta0 执行专家混合采样，之后 beta 每轮乘 beta_decay。数据集累积。"""
     os.makedirs(run_dir, exist_ok=True)
@@ -1797,7 +1693,7 @@ def run_dagger(vec, model, rounds, steps, tasks, seeds, run_dir, device="cuda", 
                                   post_craft_trb_frac=post_craft_trb_frac,
                                   post_craft_wander_frac=post_craft_wander_frac,
                                   transition_upsample=transition_upsample,
-                                  aux_coef=aux_coef, hunt_engage_upsample=hunt_engage_upsample,
+                                  hunt_engage_upsample=hunt_engage_upsample,
                                   seq_len=seq_len, ensure_rare_val=ensure_rare_val)
         summary = summarize_episodes(episodes)
         history.append({"round": k, "beta": beta, "samples": int(len(data["labels"])), "episodes": summary,

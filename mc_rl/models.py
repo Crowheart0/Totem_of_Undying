@@ -416,14 +416,13 @@ class ActorCritic(nn.Module):
             logits = torch.where(mask, logits, torch.full_like(logits, NEG_INF))
         return logits
 
-    def features(self, obs, return_pov=False):
+    def features(self, obs):
         # 向量特征向后兼容：新增特征接在末尾，旧模型只读前 vec_dim 维
         h = self.vec_norm(self.vec(obs["vec"][..., :self.vec_dim]))
-        pov_feat = None
         if self.pov is not None:
             pov_feat = self.pov(obs["pov"])
             h = self.trunk(torch.cat([pov_feat, h], dim=-1))
-        return (h, pov_feat) if return_pov else h
+        return h
 
     def _step_gru(self, h, hx=None):
         if self.gru is None:
@@ -432,8 +431,8 @@ class ActorCritic(nn.Module):
         h = h + self.gru_proj(self.gru_norm(gru_out.squeeze(1)))
         return h, new_hx
 
-    def forward_with_state(self, obs, hx=None, return_pov=False):
-        h, pov_feat = self.features(obs, return_pov=True)
+    def forward_with_state(self, obs, hx=None):
+        h = self.features(obs)
         h, new_hx = self._step_gru(h, hx)
         logits = self.pi(h)
         if self.hunt_branch is not None:
@@ -444,21 +443,18 @@ class ActorCritic(nn.Module):
             logits = logits + self.meal_branch(obs["vec"])
         logits = self._apply_mask(logits, obs.get("mask"))
         value = self.v(h).squeeze(-1)
-        if return_pov:
-            return logits, value, pov_feat, new_hx
         return logits, value, new_hx
 
-    def forward_seq(self, obs_seq, seq_valid=None, hx=None, return_pov=False):
-        """序列前向（[B, T, ...]）：用于 GRU 行为克隆训练与评估，返回最后一拍的 (logits, value[, pov_feat], new_hx)。"""
+    def forward_seq(self, obs_seq, seq_valid=None, hx=None):
+        """序列前向（[B, T, ...]）：用于 GRU 行为克隆训练与评估，返回最后一拍的 (logits, value, new_hx)。"""
         vec_seq = obs_seq["vec"]
         b, t = vec_seq.shape[0], vec_seq.shape[1]
         flat = {"vec": vec_seq.reshape(b * t, *vec_seq.shape[2:])}
         if "pov" in obs_seq and self.pov is not None:
             pov_seq = obs_seq["pov"]
             flat["pov"] = pov_seq.reshape(b * t, *pov_seq.shape[2:])
-        h_flat, pov_flat = self.features(flat, return_pov=True)
+        h_flat = self.features(flat)
         h_seq = h_flat.view(b, t, self.feat_dim)
-        last_pov = pov_flat.view(b, t, -1)[:, -1] if pov_flat is not None else None
         if self.gru is not None:
             cur_hx = hx if hx is not None else self.init_hidden(b, device=h_seq.device)
             if seq_valid is None or bool(seq_valid.all()):
@@ -488,20 +484,14 @@ class ActorCritic(nn.Module):
             logits = logits + self.meal_branch(vec_seq[:, -1])
         logits = self._apply_mask(logits, mask)
         value = self.v(h_last).squeeze(-1)
-        if return_pov:
-            return logits, value, last_pov, new_hx
         return logits, value, new_hx
 
-    def forward_with_pov(self, obs):
-        logits, value, pov_feat, _ = self.forward_with_state(obs, hx=None, return_pov=True)
-        return logits, value, pov_feat
-
     def forward(self, obs):
-        logits, value, _ = self.forward_with_state(obs, hx=None, return_pov=False)
+        logits, value, _ = self.forward_with_state(obs, hx=None)
         return logits, value
 
     def act_with_state(self, obs, hx=None, deterministic=False):
-        logits, value, new_hx = self.forward_with_state(obs, hx=hx, return_pov=False)
+        logits, value, new_hx = self.forward_with_state(obs, hx=hx)
         dist = Categorical(logits=logits)
         action = torch.argmax(logits, dim=-1) if deterministic else dist.sample()
         return action, dist.log_prob(action), value, new_hx

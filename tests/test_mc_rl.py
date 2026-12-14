@@ -1183,31 +1183,62 @@ class LearningTest(unittest.TestCase):
             new_logits, _ = up(to_tensors({"vec": vec, "pov": pov3, "mask": mask}, "cpu"))
         torch.testing.assert_close(new_logits[:, :33], old_logits, atol=1e-5, rtol=1e-5)
 
-    def test_collect_aux_load_cleaning_and_train_bc_aux_head(self):
+    def test_bc_and_dagger_help_only_offers_action_based_hunt_sampling(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from scripts.mcrl import main
+
+        for command in ("bc", "dagger"):
+            with self.subTest(command=command):
+                output = StringIO()
+                with redirect_stdout(output), self.assertRaises(SystemExit) as exit_info:
+                    main([command, "--help"])
+                self.assertEqual(exit_info.exception.code, 0)
+                self.assertIn("--hunt-engage-upsample", output.getvalue())
+                self.assertNotIn("--aux-coef", output.getvalue())
+
+    def test_collect_and_train_bc_only_use_standard_demo_fields(self):
         from mc_rl.imitation import collect, load_demos, train_bc
         from mc_rl.vec_env import SubprocVecEnv
 
-        spec = {"kind": "mock", "privileged": True, "expert": True, "collect_aux": True, "action_repeat": 8}
+        spec = {"kind": "mock", "privileged": True, "expert": True, "collect_meta": True, "action_repeat": 8}
         vec = SubprocVecEnv(2, spec)
         with tempfile.TemporaryDirectory() as tmp:
-            out_npz = os.path.join(tmp, "demo_aux.npz")
+            out_npz = os.path.join(tmp, "demo.npz")
             try:
                 data, _eps = collect(vec, None, 80, ["wood", "hunt"], [1001, 1002, 1003],
                                      out_path=out_npz, log_fn=lambda *_: None)
             finally:
                 vec.close()
-            for key in ("episode_id", "decision_index", "tick", "yaw", "pitch",
-                        "executed_macro", "aux_target", "aux_valid"):
-                self.assertIn(key, data)
-            self.assertEqual(data["aux_target"].shape[1:], (3, 4))
+            expected = {"vec", "pov", "mask", "labels", "groups", "episode_id", "decision_index",
+                        "tick", "yaw", "pitch", "executed_macro"}
+            self.assertEqual(set(data), expected)
+            with np.load(out_npz) as saved:
+                self.assertEqual(set(saved.files), expected)
+            self.assertEqual(set(vec.last_meta[0]), {"decision_index", "tick", "yaw", "pitch"})
+            self.assertTrue((data["decision_index"] > 0).any())
+            self.assertTrue((data["tick"] > 0).any())
+            np.testing.assert_array_equal(data["executed_macro"], data["labels"])
+
+            # Legacy demo columns must not affect loading, sampling, or the BC update.
+            legacy_path = os.path.join(tmp, "legacy.npz")
+            extra = np.ones((len(data["labels"]), 3, 4), dtype=np.float32)
+            np.savez(legacy_path, **data, aux_target=extra, aux_valid=extra)
             loaded = load_demos([out_npz])
-            self.assertEqual(loaded["aux_valid"].shape[1:], (3, 4))
-            model, hist = train_bc(loaded, arch="cnn_v2", epochs=2, device="cpu", log_fn=lambda *_: None,
-                                   aux_coef=1.0, hunt_engage_upsample=2, augment=False)
-            self.assertTrue(np.isfinite(hist[-1]["loss"]))
-            self.assertIn("val_aux_vis_acc", hist[-1])
-            # 部署权重不含辅助头参数
-            self.assertFalse(any("aux" in k for k in model.state_dict()))
+            legacy = load_demos([legacy_path])
+            self.assertEqual(set(legacy), expected)
+            for key in expected:
+                np.testing.assert_array_equal(loaded[key], legacy[key])
+
+            opts = dict(arch="cnn_v2", epochs=1, device="cpu", log_fn=lambda *_: None,
+                        hunt_engage_upsample=2, seed=13)
+            model, hist = train_bc(loaded, **opts)
+            other, old_hist = train_bc(dict(loaded, aux_target=extra, aux_valid=extra), **opts)
+            self.assertTrue(np.isfinite(hist[0]["loss"]))
+            self.assertEqual(hist[0]["train_samples"], old_hist[0]["train_samples"])
+            self.assertFalse(any("aux" in k for k in hist[0]))
+            for key, value in model.state_dict().items():
+                self.assertTrue(value.equal(other.state_dict()[key]), key)
 
     def test_frame_stacker_and_3f_bc_ppo_pipeline(self):
         """验证 FrameStacker 跨局清空、角度环绕、repeat=1/8 对齐、3帧 BC 训练、checkpoint 升级与 DAPG mock 冒烟。"""
@@ -1273,8 +1304,8 @@ class LearningTest(unittest.TestCase):
                 l3, _ = m3({"vec": stk_v, "pov": stk_p, "mask": raw_m})
             self.assertTrue(torch.allclose(l1, l3, atol=1e-5))
 
-            # 3. 3-frame BC 训练（含 CoordConv + Aux + trb_weight + 离线动态拼装）+ PolicyAgent repeat=1/8 对齐 + DAPG 冒烟
-            spec = {"kind": "mock", "privileged": True, "expert": True, "collect_aux": True, "action_repeat": 8}
+            # 3. 3-frame BC 训练（含 CoordConv + trb_weight + 离线动态拼装）+ PolicyAgent repeat=1/8 对齐 + DAPG 冒烟
+            spec = {"kind": "mock", "privileged": True, "expert": True, "collect_meta": True, "action_repeat": 8}
             vec_env = SubprocVecEnv(2, spec)
             out_npz = os.path.join(tmp, "demo.npz")
             try:
@@ -1290,7 +1321,7 @@ class LearningTest(unittest.TestCase):
             self.assertEqual(gathered["vec"].shape[1], stacked_vector_size(3))
 
             model, hist = train_bc(loaded, arch="cnn_v2", epochs=2, device="cpu", log_fn=lambda *_: None,
-                                   aux_coef=1.0, coord_conv=True, frame_stack=3, trb_weight=0.7,
+                                   coord_conv=True, frame_stack=3, trb_weight=0.7,
                                    align_survive_onehot=0.8, augment=True)
             self.assertEqual(model.frame_stack, 3)
             self.assertTrue(np.isfinite(hist[-1]["loss"]))
@@ -1441,7 +1472,7 @@ class LearningTest(unittest.TestCase):
 
     def test_observable_torch_memory_and_pixel_size_hunt_filter(self):
         from mc_rl.expert import Expert
-        from mc_rl.privileged import GRID_CELLS, compute_aux_targets, estimated_pixel_size, grid_index
+        from mc_rl.privileged import GRID_CELLS, estimated_pixel_size, grid_index
 
         # 1) EpisodeMemory 追踪 torches_placed / torch_fails 并在移位后清零失败计数
         mem = EpisodeMemory()
@@ -1498,14 +1529,10 @@ class LearningTest(unittest.TestCase):
         exp64 = Expert(seed=0, pov_size=64)
         exp64.reset(get_task("hunt"))
         self.assertEqual(exp64.hunt(st, priv_chick), "forward")
-        t64, _ = compute_aux_targets(st, priv_chick, pov_size=64)
-        self.assertEqual(float(t64[1, 0]), 0.0)
 
         exp128 = Expert(seed=0, pov_size=128)
         exp128.reset(get_task("hunt"))
         self.assertEqual(exp128.hunt(st, priv_chick), "turn_left")
-        t128, _ = compute_aux_targets(st, priv_chick, pov_size=128)
-        self.assertEqual(float(t128[1, 0]), 1.0)
 
     def test_masked_expert_action_tracking_and_collect_filtering(self):
         from mc_rl.imitation import collect
@@ -1693,7 +1720,7 @@ class LearningTest(unittest.TestCase):
             torch.testing.assert_close(l_base, l_gru, atol=1e-5, rtol=1e-5)
 
             # 3) 端到端：mid-chain collect -> POV-only 3f BC + GRU BC -> DAgger -> PPO -> PolicyAgent repeat=1/8
-            spec = {"kind": "mock", "privileged": True, "expert": True, "collect_aux": True,
+            spec = {"kind": "mock", "privileged": True, "expert": True, "collect_meta": True,
                     "action_repeat": 8, "start_profile": "auto"}
             vec_env = SubprocVecEnv(2, spec)
             out_npz = os.path.join(tmp, "demo_mid.npz")
@@ -1710,7 +1737,7 @@ class LearningTest(unittest.TestCase):
             self.assertTrue(np.isfinite(h_pov[-1]["loss"]))
 
             m_gru, h_gru = train_bc(loaded, arch="cnn_v2", epochs=2, device="cpu", log_fn=lambda *_: None,
-                                    coord_conv=True, gru_hidden=64, seq_len=4, aux_coef=1.0, augment=True)
+                                    coord_conv=True, gru_hidden=64, seq_len=4, augment=True)
             self.assertEqual(m_gru.gru_hidden, 64)
             self.assertTrue(np.isfinite(h_gru[-1]["loss"]))
             gru_ckpt = os.path.join(tmp, "gru.pt")
@@ -1736,7 +1763,7 @@ class LearningTest(unittest.TestCase):
 
             # GRU DAgger + GRU PPO 联合冒烟
             dagger_vec = SubprocVecEnv(2, {"kind": "mock", "privileged": True, "expert": True,
-                                           "collect_aux": True, "action_repeat": 8, "start_profile": "auto"})
+                                           "collect_meta": True, "action_repeat": 8, "start_profile": "auto"})
             try:
                 m_dag, _ = run_dagger(dagger_vec, reloaded_gru, rounds=1, steps=20, tasks=["hunt", "eat"],
                                       seeds=[6300, 6301, 6302, 6321], run_dir=os.path.join(tmp, "dag"),
