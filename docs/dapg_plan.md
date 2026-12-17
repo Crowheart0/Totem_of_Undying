@@ -2,7 +2,7 @@
 
 > 维护人：D（DAPG 整合 · 实验管理 · 展示统筹）  
 > 对应交付物：`todo_D` D0+4 整合方案文档 / D0+8 DAPG 训练脚本  
-> 更新日期：2026-11-30
+> 更新日期：2026-12-17（注：下文保留 D0+4 基于 `bc_v4_dagger.pt` 的初版设计记录；当前 v9 主线已切换至 C 交付的 `checkpoints/bc_v9_wood_tools_r3s1_h4e.pt` + `scripts/train_dapg.sh train_safe` + WiSE-FT α=0.85，最新配置与选型结论以 `docs/report_D.md` 与 `scripts/train_dapg.sh` 为准）
 
 ---
 

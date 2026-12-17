@@ -34,12 +34,16 @@ H4E 完成 6/9，双宏 2/9；微调后完成 5/9，双宏 6/9。三组插值 0.
 
 1162 在第 23,155 步结束，系统分类 cave，最后记录为 dig_down，相对出生高度 -50；1242 在第 20,089 步结束，分类 night_monster，第 19,780 步起观察到受伤。分类是启发式标签，并不直接证明具体致死事件。两局都出现过两种工具，说明合成并不保证过夜。10011、10012、10014 虽然完成，却没在采样背包中观察到原木。仅凭挥击次数无法区分没找到树、未连续瞄准或未拾取，更不能归因于某层卷积。
 
-## 五、正式结果口径（等待 A 的本地复跑）
+## 五、固定十种子自测记录与正式交付口径
 
-A 的 docs/report_A.md 记录固定十种子基线：noop 中位 17,498.5 步、1/10；daytime 18,570.5 步、3/10；random_macro 23,076.5 步、5/10。该批与九种子验证分开呈现。最终以 submission.agent 和原版 evaluate(agent) 的 results/policy.json 生成十种子逐局对比、完成数和中位数，并核对三基线原始 JSON。正式接口不自动写技能回放，需与 C 单独核对录像来源。此稿不包含尚未获得的正式成绩。
+A 的 docs/report_A.md 记录固定十种子基线：noop 中位 17,498.5 步、1/10；daytime 18,570.5 步、3/10；random_macro 23,076.5 步、5/10。
+
+本机已按对齐口径（MineRL、64×64、action_repeat=1、deterministic=True、关闭 water_guard、独立子进程逐局运行）对 `checkpoints/dapg_v9_h4e_wiseft_a085.pt` 完成固定十种子复测并录制回放（`runs/eval_official_a085/policy.json`）：完成 **8/10**（全部 20/20 满血满食），中位存活 **23,973.5** 步（均值 21,477.1 步）。其中 8/10 观察到原木入包，7/10 同局触发木剑与木镐合成宏并活过全天（11/23/47/149/211/503/607），`seed 607` 另观察到持木剑主动追击击杀绵羊并拾肉 3 块。未完成两局为：`seed 83`（652 步，标签 `other`，开局挥击误击狼被反杀）与 `seed 307`（22,299 步，标签 `cave`，白天未获原木，入夜困于 ≥2 格水流土壁洼坑持续尝试 `forward_jump` 未封顶，第 22,064 步起被顺水流落入坑中的僵尸击杀）。
+
+最终提交成绩仍以 A 使用 `submission.agent` 与原版 `evaluate(agent)` 复跑生成的 `results/policy.json` 及三基线原始 JSON 为准，不在固定十种子上回调任何参数。
 
 ## 复算入口与候选权重
 
 当前保底候选权重已同步至 `checkpoints/dapg_v9_h4e_wiseft_a085.pt`（SHA-256：`16c8fb0d680850ef8bbd5f2240c47eb5bb4e64c55f13933badf626d0095c0d86`），评测前复制到 `weights/best.pt` 即可通过 `submission.py` 加载。
 
-在仓库根目录的 mc 环境运行 `python scripts/wiseft_d.py --verify checkpoints/dapg_v9_h4e_wiseft_a085.pt` 可逐张量核对插值权重；重建参数可用 `python scripts/wiseft_d.py --alpha 0.85 --out runs/d_rebuild/best.pt`（拒绝覆盖现有文件，只重建权重，不重训）。
+在仓库根目录的 mc 环境运行 `python scripts/wiseft_d.py --verify checkpoints/dapg_v9_h4e_wiseft_a085.pt` 可逐张量核对插值权重；重建参数可用 `python scripts/wiseft_d.py --alpha 0.85 --out runs/d_rebuild/best.pt`（拒绝覆盖现有文件，只重建权重，不重训）。说明：`wiseft_d.py` 需同时读取本机训练产物 `runs/dapg_v9_h4e_safe/best.pt`（`runs/` 按 `.gitignore` 不入库）；仅需评测时直接复制 `checkpoints/dapg_v9_h4e_wiseft_a085.pt` 为 `weights/best.pt` 即可，无需运行该脚本。

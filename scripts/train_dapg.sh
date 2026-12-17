@@ -241,8 +241,11 @@ PY
     NUM_ENVS="${NUM_ENVS:-1}"
     TOTAL_STEPS="${TOTAL_STEPS:-40000}"
     MAX_EPISODES="${MAX_EPISODES:-15}"
+    SAFE_LR="${SAFE_LR:-1e-5}"
     CRITIC_WARMUP="${CRITIC_WARMUP:-8}"
-    echo "[ablation] 仅 BC 初始化 + 纯 PPO（关闭持续模仿损失） -> $RUN_DIR"
+    SAFE_TASKS="${SAFE_TASKS:-survive_day}"
+    SAFE_WEIGHTS="${SAFE_WEIGHTS:-{\"survive_day\":1.0}}"
+    echo "[ablation] 仅 BC 初始化 + 纯 PPO（与 train_safe 同配置，仅关闭持续模仿损失） -> $RUN_DIR"
     python scripts/mcrl.py ppo \
       --run "$RUN_DIR" \
       --init "$INIT_CKPT" \
@@ -250,10 +253,10 @@ PY
       --action-repeat "$ACTION_REPEAT" \
       --start-profile "$START_PROFILE" \
       --teacher-eat-below "$TEACHER_EAT_BELOW" \
-      --tasks "$TASKS" \
+      --tasks "$SAFE_TASKS" \
       --train-seeds "$TRAIN_SEEDS" \
       --staged 0 \
-      --task-weights "$TASK_WEIGHTS" \
+      --task-weights "$SAFE_WEIGHTS" \
       --num-envs "$NUM_ENVS" \
       --total-steps "$TOTAL_STEPS" \
       --max-episodes "$MAX_EPISODES" \
@@ -261,7 +264,7 @@ PY
       --bc-coef 0 \
       --bc-decay 1.0 \
       --bc-min 0 \
-      --lr "$LR" \
+      --lr "$SAFE_LR" \
       --seed "$SEED" \
       --device "$DEVICE"
     ;;
@@ -275,9 +278,11 @@ PY
     setup_real_env
     WORKERS="${WORKERS:-1}"
     VAL_SEEDS="${VAL_SEEDS:-1162,1222,1242,10010,10011,10012,10013,10014,10015}"
-    OUT_JSON="${OUT_JSON:-runs/eval/val_$(basename "$(dirname "$CKPT")")_$(basename "$CKPT" .pt).json}"
-    mkdir -p "$(dirname "$OUT_JSON")"
-    echo "[eval_val] 独立验证种子自测（对齐 submission.py: deterministic=True, action_repeat=1, seeds=$VAL_SEEDS）: $CKPT -> $OUT_JSON (workers=$WORKERS)"
+    TAG="$(basename "$(dirname "$CKPT")")_$(basename "$CKPT" .pt)"
+    VAL_RUN_DIR="${VAL_RUN_DIR:-runs/eval/val_${TAG}}"
+    OUT_JSON="${OUT_JSON:-runs/eval/val_${TAG}.json}"
+    mkdir -p "$VAL_RUN_DIR" "$(dirname "$OUT_JSON")"
+    echo "[eval_val] 独立验证种子自测（对齐 submission.py: deterministic=True, action_repeat=1, seeds=$VAL_SEEDS）: $CKPT -> $OUT_JSON (run=$VAL_RUN_DIR, workers=$WORKERS)"
     python scripts/mcrl.py eval \
       --agent policy \
       --checkpoint "$CKPT" \
@@ -287,6 +292,7 @@ PY
       --seeds "$VAL_SEEDS" \
       --workers "$WORKERS" \
       --record \
+      --run "$VAL_RUN_DIR" \
       --out "$OUT_JSON"
     ;;
 
