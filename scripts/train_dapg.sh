@@ -4,15 +4,15 @@
 # 用法：
 #   bash scripts/train_dapg.sh mock            # 10 秒：mock 环境联调 + 接口验收校验
 #   bash scripts/train_dapg.sh smoke           # 3-5 分钟：真实 Minecraft 短程冒烟（1 环境）
-#   bash scripts/train_dapg.sh train           # M3 主线：固定权重联合微调（staged=0）
+#   bash scripts/train_dapg.sh train           # M3/v9 主线：固定权重联合微调（staged=0）
+#   bash scripts/train_dapg.sh train_safe      # 防遗忘保守微调（低 lr + 温和 bc_coef + 纯 survive_day）
 #   bash scripts/train_dapg.sh staged          # 对照组：5 阶段课程解锁（staged=1）
 #   bash scripts/train_dapg.sh ablation_no_bc  # 消融组：仅 BC 初始化 + 纯 PPO（关闭持续模仿损失）
-#   bash scripts/train_dapg.sh eval_val <ckpt> # 独立验证种子自测（不碰官方 10 评测种子）
+#   bash scripts/train_dapg.sh eval_val <ckpt> # 独立验证种子自测（deterministic + action_repeat=1，不碰官方 10 种子）
 #
 # 可通过环境变量覆盖默认配置（便于 16GB 笔记本与多核服务器共用）：
-#   NUM_ENVS=2 DEVICE=cpu LR=1e-4 TOTAL_STEPS=100000 MAX_EPISODES=100 \
-#   INIT_CKPT=checkpoints/bc_v4_dagger.pt RUN_DIR=runs/dapg_v1 \
-#   bash scripts/train_dapg.sh train
+#   NUM_ENVS=1 DEVICE=cpu INIT_CKPT=checkpoints/bc_v9_wood_tools_r3s1_h4e.pt \
+#   RUN_DIR=runs/dapg_v9_h4e bash scripts/train_dapg.sh train_safe
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -22,17 +22,24 @@ if [[ -z "$MODE" ]]; then
   exit 1
 fi
 
-INIT_CKPT="${INIT_CKPT:-checkpoints/bc_v4_dagger.pt}"
+INIT_CKPT="${INIT_CKPT:-checkpoints/bc_v9_wood_tools_r3s1_h4e.pt}"
 POV_SIZE="${POV_SIZE:-64}"
+ACTION_REPEAT="${ACTION_REPEAT:-8}"
+START_PROFILE="${START_PROFILE:-none}"
+TEACHER_EAT_BELOW="${TEACHER_EAT_BELOW:-18}"
 DEVICE="${DEVICE:-cpu}"
 LR="${LR:-1e-4}"
 SEED="${SEED:-0}"
-TASKS="${TASKS:-wood,craft,survive_day}"
+TASKS="${TASKS:-wood,craft,tools,survive_day}"
+TRAIN_SEEDS="${TRAIN_SEEDS:-1300-1999}"
 if [[ -z "${TASK_WEIGHTS:-}" ]]; then
-  TASK_WEIGHTS='{"wood":0.25,"craft":0.15,"survive_day":0.6}'
+  TASK_WEIGHTS='{"wood":0.2,"craft":0.15,"tools":0.15,"survive_day":0.5}'
 fi
 
 setup_real_env() {
+  export OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"
+  export MKL_NUM_THREADS="${MKL_NUM_THREADS:-2}"
+  export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-2}"
   export JAVA_HOME="${JAVA_HOME:-${CONDA_PREFIX:-}}"
   if [[ -n "$JAVA_HOME" ]]; then
     export PATH="$JAVA_HOME/bin:$PATH"
@@ -57,6 +64,10 @@ case "$MODE" in
       --env mock --device "$DEVICE" \
       --run "$RUN_DIR" \
       --init "$INIT_CKPT" \
+      --pov-size "$POV_SIZE" \
+      --action-repeat "$ACTION_REPEAT" \
+      --start-profile "$START_PROFILE" \
+      --teacher-eat-below "$TEACHER_EAT_BELOW" \
       --tasks wood,craft \
       --train-seeds 1000-1003 \
       --num-envs 2 \
@@ -70,7 +81,7 @@ case "$MODE" in
       --bc-min 0 \
       --seed "$SEED"
 
-    echo "[mock] 自动校验 D0+12 接口验收条件..."
+    echo "[mock] 自动校验接口验收条件..."
     RUN_DIR="$RUN_DIR" python - <<'PY'
 import json, math, os
 from mc_rl.models import load_checkpoint
@@ -89,20 +100,24 @@ for r in rows:
           f"bc_acc={r['bc_acc']:.4f}, bc_valid_frac={r['bc_valid_frac']:.4f}")
 
 model, _ = load_checkpoint(os.path.join(run_dir, "last.pt"), device="cpu")
-print(f"MOCK_ACCEPTANCE_OK: {type(model).__name__}, pov_size={model.pov_size}")
+print(f"MOCK_ACCEPTANCE_OK: {type(model).__name__}, pov_size={model.pov_size}, vec_dim={model.vec_dim}, actions={model.num_actions}")
 PY
     ;;
 
   smoke)
     setup_real_env
-    RUN_DIR="${RUN_DIR:-runs/dapg_smoke_real}"
+    RUN_DIR="${RUN_DIR:-runs/dapg_v9_smoke}"
     NUM_ENVS="${NUM_ENVS:-1}"
-    echo "[smoke] 真实 Minecraft 短程冒烟 -> $RUN_DIR (num_envs=$NUM_ENVS, device=$DEVICE)"
+    echo "[smoke] 真实 Minecraft 短程冒烟 -> $RUN_DIR (init=$INIT_CKPT, num_envs=$NUM_ENVS, device=$DEVICE)"
     python scripts/mcrl.py ppo \
       --run "$RUN_DIR" \
       --init "$INIT_CKPT" \
       --pov-size "$POV_SIZE" \
-      --tasks wood,craft,survive_day \
+      --action-repeat "$ACTION_REPEAT" \
+      --start-profile "$START_PROFILE" \
+      --teacher-eat-below "$TEACHER_EAT_BELOW" \
+      --tasks "$TASKS" \
+      --train-seeds "$TRAIN_SEEDS" \
       --staged 0 \
       --task-weights "$TASK_WEIGHTS" \
       --num-envs "$NUM_ENVS" \
@@ -119,20 +134,24 @@ PY
 
   train)
     setup_real_env
-    RUN_DIR="${RUN_DIR:-runs/dapg_v1}"
-    NUM_ENVS="${NUM_ENVS:-2}"
+    RUN_DIR="${RUN_DIR:-runs/dapg_v9}"
+    NUM_ENVS="${NUM_ENVS:-1}"
     TOTAL_STEPS="${TOTAL_STEPS:-100000}"
     MAX_EPISODES="${MAX_EPISODES:-100}"
-    BC_COEF="${BC_COEF:-0.5}"
-    BC_DECAY="${BC_DECAY:-0.96}"
-    BC_MIN="${BC_MIN:-0.02}"
-    CRITIC_WARMUP="${CRITIC_WARMUP:-3}"
-    echo "[train] 路线 3 DAPG 正式训练 -> $RUN_DIR (init=$INIT_CKPT, num_envs=$NUM_ENVS, device=$DEVICE)"
+    BC_COEF="${BC_COEF:-0.3}"
+    BC_DECAY="${BC_DECAY:-0.98}"
+    BC_MIN="${BC_MIN:-0.05}"
+    CRITIC_WARMUP="${CRITIC_WARMUP:-5}"
+    echo "[train] 路线 3 DAPG 正式训练 -> $RUN_DIR (init=$INIT_CKPT, train_seeds=$TRAIN_SEEDS, num_envs=$NUM_ENVS, device=$DEVICE)"
     python scripts/mcrl.py ppo \
       --run "$RUN_DIR" \
       --init "$INIT_CKPT" \
       --pov-size "$POV_SIZE" \
+      --action-repeat "$ACTION_REPEAT" \
+      --start-profile "$START_PROFILE" \
+      --teacher-eat-below "$TEACHER_EAT_BELOW" \
       --tasks "$TASKS" \
+      --train-seeds "$TRAIN_SEEDS" \
       --staged 0 \
       --task-weights "$TASK_WEIGHTS" \
       --num-envs "$NUM_ENVS" \
@@ -147,21 +166,62 @@ PY
       --device "$DEVICE"
     ;;
 
+  train_safe)
+    setup_real_env
+    RUN_DIR="${RUN_DIR:-runs/dapg_v9_h4e_safe}"
+    NUM_ENVS="${NUM_ENVS:-1}"
+    TOTAL_STEPS="${TOTAL_STEPS:-40000}"
+    MAX_EPISODES="${MAX_EPISODES:-15}"
+    SAFE_LR="${SAFE_LR:-1e-5}"
+    BC_COEF="${BC_COEF:-0.15}"
+    BC_DECAY="${BC_DECAY:-0.98}"
+    BC_MIN="${BC_MIN:-0.05}"
+    CRITIC_WARMUP="${CRITIC_WARMUP:-8}"
+    SAFE_TASKS="${SAFE_TASKS:-survive_day}"
+    SAFE_WEIGHTS="${SAFE_WEIGHTS:-{\"survive_day\":1.0}}"
+    echo "[train_safe] DAPG 防遗忘保守微调 -> $RUN_DIR (init=$INIT_CKPT, lr=$SAFE_LR, bc=$BC_COEF->$BC_MIN, warmup=$CRITIC_WARMUP, max_eps=$MAX_EPISODES)"
+    python scripts/mcrl.py ppo \
+      --run "$RUN_DIR" \
+      --init "$INIT_CKPT" \
+      --pov-size "$POV_SIZE" \
+      --action-repeat "$ACTION_REPEAT" \
+      --start-profile "$START_PROFILE" \
+      --teacher-eat-below "$TEACHER_EAT_BELOW" \
+      --tasks "$SAFE_TASKS" \
+      --train-seeds "$TRAIN_SEEDS" \
+      --staged 0 \
+      --task-weights "$SAFE_WEIGHTS" \
+      --num-envs "$NUM_ENVS" \
+      --total-steps "$TOTAL_STEPS" \
+      --max-episodes "$MAX_EPISODES" \
+      --critic-warmup "$CRITIC_WARMUP" \
+      --bc-coef "$BC_COEF" \
+      --bc-decay "$BC_DECAY" \
+      --bc-min "$BC_MIN" \
+      --lr "$SAFE_LR" \
+      --seed "$SEED" \
+      --device "$DEVICE"
+    ;;
+
   staged)
     setup_real_env
-    RUN_DIR="${RUN_DIR:-runs/dapg_staged}"
-    NUM_ENVS="${NUM_ENVS:-2}"
+    RUN_DIR="${RUN_DIR:-runs/dapg_v9_staged}"
+    NUM_ENVS="${NUM_ENVS:-1}"
     TOTAL_STEPS="${TOTAL_STEPS:-100000}"
     MAX_EPISODES="${MAX_EPISODES:-100}"
     BC_COEF="${BC_COEF:-0.5}"
     BC_DECAY="${BC_DECAY:-0.98}"
     BC_MIN="${BC_MIN:-0.02}"
     CRITIC_WARMUP="${CRITIC_WARMUP:-3}"
-    echo "[staged] 5 阶段课程解锁 DAPG 对照训练 -> $RUN_DIR (num_envs=$NUM_ENVS, device=$DEVICE)"
+    echo "[staged] 5 阶段课程解锁 DAPG 对照训练 -> $RUN_DIR (train_seeds=$TRAIN_SEEDS, num_envs=$NUM_ENVS, device=$DEVICE)"
     python scripts/mcrl.py ppo \
       --run "$RUN_DIR" \
       --init "$INIT_CKPT" \
       --pov-size "$POV_SIZE" \
+      --action-repeat "$ACTION_REPEAT" \
+      --start-profile "$START_PROFILE" \
+      --teacher-eat-below "$TEACHER_EAT_BELOW" \
+      --train-seeds "$TRAIN_SEEDS" \
       --staged 1 \
       --num-envs "$NUM_ENVS" \
       --total-steps "$TOTAL_STEPS" \
@@ -177,17 +237,21 @@ PY
 
   ablation_no_bc)
     setup_real_env
-    RUN_DIR="${RUN_DIR:-runs/ablation_bc_init_only}"
-    NUM_ENVS="${NUM_ENVS:-2}"
-    TOTAL_STEPS="${TOTAL_STEPS:-100000}"
-    MAX_EPISODES="${MAX_EPISODES:-100}"
-    CRITIC_WARMUP="${CRITIC_WARMUP:-3}"
+    RUN_DIR="${RUN_DIR:-runs/ablation_v9_no_bc}"
+    NUM_ENVS="${NUM_ENVS:-1}"
+    TOTAL_STEPS="${TOTAL_STEPS:-40000}"
+    MAX_EPISODES="${MAX_EPISODES:-15}"
+    CRITIC_WARMUP="${CRITIC_WARMUP:-8}"
     echo "[ablation] 仅 BC 初始化 + 纯 PPO（关闭持续模仿损失） -> $RUN_DIR"
     python scripts/mcrl.py ppo \
       --run "$RUN_DIR" \
       --init "$INIT_CKPT" \
       --pov-size "$POV_SIZE" \
+      --action-repeat "$ACTION_REPEAT" \
+      --start-profile "$START_PROFILE" \
+      --teacher-eat-below "$TEACHER_EAT_BELOW" \
       --tasks "$TASKS" \
+      --train-seeds "$TRAIN_SEEDS" \
       --staged 0 \
       --task-weights "$TASK_WEIGHTS" \
       --num-envs "$NUM_ENVS" \
@@ -209,14 +273,16 @@ PY
       exit 1
     fi
     setup_real_env
-    WORKERS="${WORKERS:-2}"
-    VAL_SEEDS="${VAL_SEEDS:-4001,4002,4003,4004}"
+    WORKERS="${WORKERS:-1}"
+    VAL_SEEDS="${VAL_SEEDS:-1162,1222,1242,10010,10011,10012,10013,10014,10015}"
     OUT_JSON="${OUT_JSON:-runs/eval/val_$(basename "$(dirname "$CKPT")")_$(basename "$CKPT" .pt).json}"
     mkdir -p "$(dirname "$OUT_JSON")"
-    echo "[eval_val] 独立验证种子自测（非官方 10 种子，seeds=$VAL_SEEDS）: $CKPT -> $OUT_JSON (workers=$WORKERS)"
+    echo "[eval_val] 独立验证种子自测（对齐 submission.py: deterministic=True, action_repeat=1, seeds=$VAL_SEEDS）: $CKPT -> $OUT_JSON (workers=$WORKERS)"
     python scripts/mcrl.py eval \
       --agent policy \
       --checkpoint "$CKPT" \
+      --action-repeat 1 \
+      --deterministic \
       --validation \
       --seeds "$VAL_SEEDS" \
       --workers "$WORKERS" \
@@ -226,7 +292,7 @@ PY
 
   *)
     echo "未知模式: $MODE"
-    sed -n '2,10p' "$0"
+    sed -n '2,11p' "$0"
     exit 1
     ;;
 esac
