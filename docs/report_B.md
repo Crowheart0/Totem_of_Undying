@@ -1,6 +1,6 @@
 # PPO 训练与强化学习消融
 
-组员 B　｜　MineRL 0.4.4，`survive_day`　｜　2026 年 12 月 19 日
+组员 B　｜　MineRL 0.4.4，`survive_day`　｜　2026 年 12 月 19 日消融验证，12 月 20 日正式评测
 
 **纯 PPO 在九个独立验证种子上通关 5 局，去掉熵奖励后为 0 局。** 将多步优势估计改为单步 TD 后，通关数仍为 5 局，但四次失败都发生在第 9,000 刻以前。两个策略的中位数只差 5 刻，平均存活时间却相差约 5,209 刻。为解释这一差异，我们同时分析逐局存活时间和宏动作记录。
 
@@ -75,17 +75,38 @@ $$
 
 **解释范围。** 每组只有一个训练随机种子，同一世界种子下的出生坐标也可能不同。死因来自启发式分类。单步 TD 和无熵奖励各自与纯 PPO 只改变一个系数。H4E 与纯 PPO 的视觉输入、网络结构、初始化、训练步数和学习率均不同，二者之差不能单独估计 BC 初始化的贡献。本次也没有独立复跑关闭全部学习的同架构对照。D 的插值候选使用这批验证种子选型，其成绩应与正式测试分开报告。
 
-## 4. 数据与复现
+## 4. 固定十种子正式评测
+
+2026 年 12 月 20 日，A 使用 `submission.agent` 与原版 `evaluate(agent)` 串行评测最终学习策略。下表根据 [A 的逐种子表](report_A.md) 复算，学习策略的十个刻数均与 [M5 验收记录](验收记录.md) 一致。三基线取自 11 月 28 日的固定十种子实测。这里的统计与第 3 节的九种子验证分开。
+
+| 策略 | 中位存活（刻） | 平均存活（刻） | 通关 |
+|---|---:|---:|---:|
+| 空操作 | 17,498.5 | 17,535.4 | 1/10 |
+| 白天脚本 | 18,570.5 | 19,175.3 | 3/10 |
+| 随机宏动作 | 23,076.5 | 20,308.9 | 5/10 |
+| 最终学习策略 | **23,988.5** | **23,464.6** | **9/10** |
+
+在这批固定种子上，最终策略比通关数最高的基线（随机宏动作）多通关 4 局，中位存活时间多 912 刻。唯一未通关的是种子 23，存活 18,735 刻，结束时生命为 0、饱食度为 15。正式入口未记录死因。A 另行补跑种子 23 得到 17,031 刻和 `cave` 标签，只作诊断，不能将该标签归给正式局。
+
+**与早期失败案例的对照。** [D 的候选自测](report_D.md) 通关 8/10，失败种子为 83 和 307。两者在 A 的正式批次分别存活 23,996 和 23,999 刻，均通关。跨批结果有波动，不能据此判定误击或困坑问题已经解决。
+
+在 B 的九种子验证中，纯 PPO 只调用冲刺跳跃和向下挖掘两种宏动作，没有调用砍树或攻击宏。保留 H4E 初始化、关闭持续模仿后，九局都调用了砍树宏，其中一局调用了攻击宏。这个对照反映了动作选择的差异，无法确认是否实际取得原木。B 的验证集不含 83 和 307，宏动作总数也不能还原开局顺序、攻击目标或入坑轨迹。上述两局的具体机制仍需对应批次的回放核验。
+
+## 5. 数据与复现
 
 - 代码版本 `2636652`。实现见 [mc_rl/ppo.py](../mc_rl/ppo.py) 中的 `compute_gae`、`ppo_loss`、`ppo_update` 和 `train_ppo`。运行环境为 WSL2、Python 3.8.20、Java 8、MineRL 0.4.4、PyTorch 2.4.1 CPU。
-- [交互看板](dashboard_B.html) 内嵌训练指标和逐种子记录，可下载后离线打开。[36 局验证明细](validation_B.csv) 可直接复算表中数据。`completed_day` 为 1 表示通关，两种工具的合成宏次数都大于 0 即计入同局触发。
+- [交互看板](dashboard_B.html) 内嵌训练指标和逐种子记录，可下载后离线打开。[36 局验证明细](validation_B.csv) 可复算第 3 节的消融表。`completed_day` 为 1 表示通关，两种工具的合成宏次数都大于 0 即计入同局触发。
 - [纯 PPO 基线权重](../checkpoints/ppo_b_mlp.pt) 对应第 28 轮选取的 `ppo/best.pt`，仅用于组内复核和备用。最终提交权重由 D 确定。
 - 本地训练目录为 `runs/b_real/{ppo,no_gae,no_entropy,h4e_no_bc}/`，各组 `command.txt`、`config.json`、`metrics.jsonl` 和 `episodes.jsonl` 分别保存命令、配置、更新数据和局级记录。验证原始数据位于 `runs/b_real/validation/`。这些原始文件、另外三组的模型和交接压缩包保留在本地。
 - 纯 PPO 使用 `scripts/mcrl.py ppo`，核心参数为 `--env minerl --arch mlp --num-envs 1 --tasks survive_day --staged 0 --train-seeds 1300-1999 --seed 0 --total-steps 9984 --max-episodes 15 --bc-coef 0 --bc-min 0 --device cpu`。两项消融分别附加 `--lam 0` 或 `--ent-coef 0`。H4E 对照采用 [训练脚本](../scripts/train_dapg.sh) 的 `ablation_no_bc` 配置，初始权重为 `checkpoints/bc_v9_wood_tools_r3s1_h4e.pt`。
 - 验证使用 `scripts/mcrl.py eval`，指定 `--agent policy --checkpoint <组目录>/best.pt --validation --deterministic --action-repeat 1 --workers 1 --seeds 1162,1222,1242,10010,10011,10012,10013,10014,10015`。训练期间的模拟接口测试单独展示，不计入真实训练曲线。
 
-### M5 数据同步与打包说明（供组内交接）
+### BC 接口交叉检查（供组内交接）
 
-截至本次交接，B 的九种子验证已完成。固定十种子栏采用 [A 的三基线记录](report_A.md) 和 [D 的插值候选自测](report_D.md)。D 自测通关 8/10，中位存活 23,973.5 刻。公开记录仅给出两局失败的准确刻数，其余八局在看板中留空。A 通过最终 `submission.agent` 与原版 `evaluate(agent)` 生成的正式 `policy.json` 和三份原始基线 JSON 尚未同步到本分支。
+[离线 BC](../mc_rl/imitation.py) 在训练前过滤越界和非法标签，按类别或样本加权。[在线 PPO](../mc_rl/ppo.py) 使用同一套宏动作编号和合法性掩码，对有效教师标签等权计算交叉熵。实际训练所用 WSL 环境的 6 项相关测试均通过。Windows 环境通过 5 项，`test_bc_then_ppo_smoke` 在 `evaluate_bc` 处收到 32 位整型标签，交叉熵要求长整型类别索引。建议 C 在训练和验证两处显式指定 `torch.long` 后复测。本次未改动训练代码。
 
-打包时，将最终 `policy.json`、`noop.json`、`daytime.json`、`random_macro.json` 放入 `runs/eval/`。打开本地看板，在「M5 固定十种子对照」中导入四份文件，核对后将更新版导出为 `runs/dashboard.html`。[打包脚本](../scripts/package_submission.py) 会把它复制到提交包的 `results/dashboard.html`。这两个目录由 Git 忽略。D 统稿时可将本章和 [B 的答辩页](pre_B.pptx) 并入小组报告与演示文稿。
+### M5 数据来源与打包（供组内交接）
+
+看板已包含提交 `6cf4fb0` 中 A 发布的四组逐种子数据。原始评测 JSON 由 A 在打包机保存，B 本机未取得这些文件，当前数据核对依据为报告和验收记录。
+
+打包前，在看板「M5 固定十种子对照」中导入 `runs/eval/` 下的 `policy.json`、`noop.json`、`daytime.json` 和 `random_macro.json`。如有差异，看板会标出策略与种子，需先确认评测批次。核对后将导出的文件保存为 `runs/dashboard.html`。[打包脚本](../scripts/package_submission.py) 会复制到提交包的 `results/dashboard.html`。这两个目录均由 Git 忽略。D 统稿时可将本章及 [B 的答辩页](pre_B.pptx) 并入小组材料。

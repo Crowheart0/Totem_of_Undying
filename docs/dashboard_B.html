@@ -26,7 +26,7 @@ small{font-size:13px}details{margin-top:16px}summary{cursor:pointer;font-weight:
 @media(max-width:760px){section{padding:16px 13px}header{padding:19px 0}.counts{gap:22px}.counts b{font-size:21px}body,nav a{font-size:14px}h2{font-size:20px}nav>div{gap:18px}th,td{padding:9px 8px;font-size:14px}table td:first-child,table th:first-child{position:sticky;left:0;background:#f6f9fb;z-index:1}#tip{font-size:12px}.bar{display:none}#graph{overflow-x:auto}svg{min-width:650px}.legend label{font-size:13px}}
 @media print{nav,button,.button,select,input,#tip{display:none!important}section{page-break-inside:avoid;margin:7px 0;padding:12px}body{background:white;font-size:12px}header{background:white;color:var(--ink)}.meta,header p,.counts span{color:var(--sub)}td,th{font-size:12px;padding:6px}.wrap{overflow:visible}.seed{display:block!important;font-size:12px}*{print-color-adjust:exact}}
 </style></head><body>
-<header><div><div><div class="meta">AI3603　/　TOTEM OF UNDYING　/　组员 B</div><h1>PPO 训练与消融实验</h1><p>MineRL 0.4.4 真实生存环境　　2026 年 12 月 19 日</p></div>
+<header><div><div><div class="meta">AI3603　/　TOTEM OF UNDYING　/　组员 B</div><h1>PPO 训练与消融实验</h1><p>MineRL 0.4.4　　12 月 19 日完成消融验证，12 月 20 日完成正式评测</p></div>
 <div class="counts"><div><b>56,931</b><span>训练决策步</span></div><div><b>47</b><span>完整训练局</span></div><div><b>36</b><span>独立验证局</span></div></div></div></header>
 <nav><div><a href="#summary">消融结果</a><a href="#train">训练曲线</a><a href="#seeds">逐局分析</a><a href="#m5">M5 固定十种子</a><a href="#method">方法与来源</a></div></nav>
 <main>
@@ -49,9 +49,12 @@ small{font-size:13px}details{margin-top:16px}summary{cursor:pointer;font-weight:
 <div class="wrap" id="matrix"></div><div id="focus" aria-live="polite"></div>
 </section>
 <section id="m5"><h2>M5 固定十种子对照</h2>
-<p id="m5intro">三基线取自 A 的报告。α = 0.85 的插值候选取自 D 的自测，正式提交以 A 用原版 evaluate(agent) 复跑的结果为准。此表与九种子验证分开统计。</p>
+<p id="m5intro"></p>
 <div class="wrap" id="fixed"></div>
-<details><summary>展开固定十种子逐局存活刻数</summary><div class="wrap" id="ft"></div><p id="missing"></p></details>
+<p class="note" id="diagnosis"><b>仅种子 23 未通关。</b>正式局存活 18,735 刻，结束时生命为 0、饱食度为 15，未记录死因。补跑的 17,031 刻和 cave 标签仅供诊断。</p>
+<details open><summary>固定十种子逐局存活刻数</summary><div class="wrap" id="ft"></div></details>
+<p class="dim">内嵌数据来自 A 的 docs/report_A.md（提交 6cf4fb0），学习策略逐局刻数与 docs/验收记录.md 一致。三基线实测于 2026 年 11 月 28 日。D 早期自测的 8/10 仅供选型，和上方九种子验证一样，均不计入正式成绩。</p>
+<p class="note" id="mismatch" role="status" hidden></p>
 <details id="importer"><summary>用本地评测 JSON 更新对照表</summary>
 <p>选择 policy.json、noop.json、daytime.json 或 random_macro.json，可多选。看板会核对种子、存活刻数与通关统计。文件只在本机读取。导出后用新 HTML 交接更新后的数据。</p>
 <input type="file" multiple accept=".json" id="files"><button id="download" disabled>导出更新后的看板</button><p role="status" id="status"></p></details>
@@ -109,13 +112,43 @@ function matrix(){
 }
 $('filter').onchange=matrix;matrix();
 const labels={noop:'空操作',daytime:'白天脚本',random_macro:'随机宏动作',policy:'学习策略'},fixedSeeds=base.map(r=>r[0]);
+// A 的正式逐局记录，以种子匹配，不依赖基线表的行序。
+const policyBySeed={
+ 11:23990,23:18735,47:23983,83:23996,149:23987,
+ 211:23993,307:23999,401:23999,503:23984,607:23980
+};
+const published={
+ noop:base.map(r=>r[1]),daytime:base.map(r=>r[2]),random_macro:base.map(r=>r[3]),
+ policy:fixedSeeds.map(seed=>policyBySeed[seed])
+};
 let records=JSON.parse($('official').textContent);
 function showFixed(){
- const cols=Object.keys(labels),values=cols.map((k,i)=>records[k]?.steps||base.map(r=>r[i+1]??({83:652,307:22299}[r[0]]??null)));
- table('fixed',['策略','中位存活（刻）','通关局数','通关率','数据来源'],cols.map((k,i)=>{const r=records[k],v=values[i],n=r?.n??(i===3?8:v.filter(t=>t>=23800).length);return [labels[k]+(i===3&&!r?'（α = 0.85）':''),num(i===3&&!r?23973.5:med(v),1),n+' / 10',n*10+'%',r?k+'.json':i===3?'D 自测':'A 基线记录']}));
- table('ft',['种子',...Object.values(labels)],fixedSeeds.map((seed,j)=>[seed,...values.map(v=>num(v[j]))]));
- $('missing').textContent=records.policy?'':'D 的报告只列出两局失败的准确刻数。其余八局均通关，未公布的刻数用横线表示。';
- $('m5intro').textContent='九种子验证不计入本表。'+(records.policy?'学习策略采用导入的 policy.json。':'学习策略采用 D 的十种子自测，正式成绩以 A 使用原版 evaluate(agent) 的复跑结果为准。')+'未导入的三基线取自 A 的报告。'
+ const cols=Object.keys(labels),mismatches=[];
+ const groups=cols.map(k=>{
+  const steps=records[k]?.steps??published[k];
+  const completed=records[k]?.completed??steps.map(t=>t>=23800);
+  const changed=fixedSeeds.filter((seed,j)=>steps[j]!==published[k][j]||completed[j]!==(published[k][j]>=23800));
+  if(changed.length)mismatches.push(labels[k]+'（种子 '+changed.join('、')+'）');
+  return {k,steps,completed,n:completed.filter(Boolean).length,changed};
+ });
+ const policy=groups.find(g=>g.k==='policy');
+ const source=records.policy?'导入的 policy.json':'A 于 2026 年 12 月 20 日使用原版 evaluate(agent) 得到的正式结果';
+ $('m5intro').textContent=source+'显示，学习策略通关 '+policy.n+'/10，中位存活 '+num(med(policy.steps),1)+' 刻。';
+ $('diagnosis').hidden=policy.changed.length>0;
+ $('mismatch').hidden=!mismatches.length;
+ $('mismatch').textContent=mismatches.length?'以下导入值与 A 的报告不同，请在打包前确认评测批次。'+mismatches.join('，'):'';
+ table('fixed',['策略','中位存活（刻）','平均存活（刻）','通关局数','通关率','数据来源'],groups.map(({k,steps,n})=>[
+  labels[k],num(med(steps),1),num(sum(steps)/steps.length,1),n+' / 10',n*10+'%',
+  records[k]?k+'.json':k==='policy'?'A 正式评测记录':'A 基线记录'
+ ]));
+ table('ft',['种子',...Object.values(labels)],fixedSeeds.map((seed,j)=>[
+  seed,...groups.map(g=>num(g.steps[j]))
+ ]));
+ document.querySelectorAll('#ft tbody tr').forEach((tr,j)=>{
+  const cell=tr.lastElementChild;
+  cell.className=policy.completed[j]?'ok':'bad';
+  cell.append(policy.completed[j]?'　通关':'　未通关');
+ });
 }
 showFixed();
 function save(name,blob){const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3000)}
@@ -127,9 +160,17 @@ $('files').onchange=async ev=>{
  const k=file.name.replace(/\.json$/i,''),d=JSON.parse((await file.text()).replace(/^\uFEFF/,''));
  if(!Object.hasOwn(labels,k)||newer[k]||d.env_kind&&d.env_kind!=='minerl'||d.evaluation_protocol==='validation'||d.agent&&d.agent!==k||d.completion_threshold!=null&&d.completion_threshold!==23800)throw Error('文件名、策略或环境不符合固定十种子评测要求');
  const a=d.episodes;if(!Array.isArray(a)||a.length!==10||!fixedSeeds.every(s=>a.some(e=>e.seed===s)))throw Error('请提供完整的 10 个固定种子');
- let n=0,steps=fixedSeeds.map(s=>{let e=a.find(t=>t.seed===s),v=e.survival_steps;if(!Number.isInteger(v)||v<0||v>24000)throw Error('存活刻数无效');let ok=v>=23800&&e.alive!==false&&(e.life==null||e.life>0);if(e.completed_day!=null&&ok!==e.completed_day)throw Error('单局通关标记不一致');n+=+ok;return v});
+ const ordered=fixedSeeds.map(s=>a.find(t=>t.seed===s));
+ const steps=ordered.map(e=>e.survival_steps);
+ if(steps.some(v=>!Number.isInteger(v)||v<0||v>24000))throw Error('存活刻数无效');
+ const completed=ordered.map(e=>{
+  const ok=e.survival_steps>=23800&&e.alive!==false&&(e.life==null||e.life>0);
+  if(e.completed_day!=null&&ok!==e.completed_day)throw Error('单局通关标记不一致');
+  return ok;
+ });
+ const n=completed.filter(Boolean).length;
  if(n!==d.completed_day_count||med(steps)!==d.median_survival_steps)throw Error('汇总值与逐局数据不符');
- newer[k]={n,steps}
+ newer[k]={steps,completed}
  }
  Object.assign(records,newer);showFixed();$('status').textContent='已核对并更新 '+Object.keys(newer).join('、')+'。';$('download').disabled=false
  }catch(err){$('status').textContent='未导入。'+err.message}
