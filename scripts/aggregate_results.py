@@ -10,6 +10,7 @@
 import argparse
 import json
 from collections import Counter
+from pathlib import Path
 
 THRESHOLD = 23800
 
@@ -32,7 +33,7 @@ def main(argv=None):
         survived = sum(1 for e in eps if e["survival_steps"] >= THRESHOLD)
         causes = Counter(e.get("death_cause") for e in eps if e.get("death_cause"))
         rows.append({
-            "agent": report.get("agent", path),
+            "agent": report.get("agent") or Path(path).stem,
             "median": report.get("median_survival_steps"),
             "survived": survived,
             "total": len(eps),
@@ -59,10 +60,13 @@ def main(argv=None):
 
     if args.md:
         lines = ["# 三基线 × 学习策略对比", "",
-                 f"> 判定口径：`survival_steps >= {THRESHOLD}` 算「活过一天」。数据来源：`mcrl.py eval`。",
+                 f"> 判定口径：`survival_steps >= {THRESHOLD}` 算「活过一天」。三基线数据来源：`mcrl.py eval`；"
+                 "学习策略数据来源：正式 `evaluate(agent)`（`results/policy.json`）。",
                  "", "| 策略 | 中位存活步数 | 活过一天 | 死因分布 |", "| --- | --- | --- | --- |"]
         for r in rows:
-            cause_str = ", ".join(f"{k}×{v}" for k, v in r["causes"].most_common()) or "—"
+            cause_str = ", ".join(f"{k}×{v}" for k, v in r["causes"].most_common())
+            if not cause_str:
+                cause_str = "未采集（正式 evaluate 无该字段）" if r["agent"] == "policy" else "—"
             lines.append(f"| {r['agent']} | {r['median']} | {r['survived']}/{r['total']} | {cause_str} |")
         lines += ["", "## 每种子明细", "", "| seed | " + " | ".join(r["agent"] for r in rows) + " |",
                   "| --- | " + " | ".join("---" for _ in rows) + " |"]

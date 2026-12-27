@@ -21,6 +21,13 @@ REQUIRED_FILES = [
     "code/mc_rl/ppo.py",
     "code/mc_rl/imitation.py",
     "code/mc_rl/expert.py",
+    "code/mc_rl/models.py",
+    "code/mc_rl/features.py",
+    "code/mc_rl/macros.py",
+    "code/mc_rl/hunt_vision.py",
+    "code/mc_rl/task_env.py",
+    "code/mc_rl/privileged.py",
+    "code/mc_rl/vec_env.py",
     "results/policy.json",
     "results/noop.json",
     "results/daytime.json",
@@ -156,8 +163,9 @@ def check(submit_dir: Path, sid: str, allow_missing: bool = False):
                 if code_mc.exists():
                     for f in code_mc.glob("*.py"):
                         _shutil.copy2(f, merged / f.name)
-                _sys.path.insert(0, str(overlay_tmp))
+                # 顺序：提交的 mc_rl 覆盖层优先，其后才是基线仓库的 survive_day/ 等模块。
                 _sys.path.insert(0, str(baseline_root))  # survive_day/ 等基线模块
+                _sys.path.insert(0, str(overlay_tmp))
             else:
                 warn("找不到基线包（mc_rl/），import 自测降级：只用 code/ 目录")
                 _sys.path.insert(0, str(submit_dir / "code"))
