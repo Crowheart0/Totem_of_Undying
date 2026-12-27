@@ -826,6 +826,26 @@ class LearningTest(unittest.TestCase):
         torch.testing.assert_close(model.pi.bias.grad, expected_grad, rtol=1e-5, atol=1e-7)
         torch.testing.assert_close(model.pi.bias, original_bias - 0.5 * expected_grad)
 
+    def test_train_bc_accepts_int32_labels(self):
+        from mc_rl.imitation import train_bc
+        from mc_rl.macros import NUM_MACROS
+
+        # Windows 上的 NumPy 1.x 可生成 int32 标签。增强会转换训练标签，验证集保留原类型。
+        n = 8
+        data = {
+            "vec": np.zeros((n, vector_size(len(TASKS))), dtype=np.float32),
+            "pov": np.zeros((n, 64, 64, 3), dtype=np.uint8),
+            "mask": np.ones((n, NUM_MACROS), dtype=bool),
+            "labels": np.array([MACRO_INDEX["chop"], MACRO_INDEX["forward"]] * (n // 2), dtype=np.int32),
+            "groups": np.array([1002] * 6 + [1001] * 2, dtype=np.int64),
+        }
+        for augment in (False, True):
+            with self.subTest(augment=augment):
+                _, history = train_bc(data, arch="mlp", epochs=1, device="cpu", augment=augment,
+                                      log_fn=lambda *_: None)
+                self.assertTrue(np.isfinite(history[0]["loss"]))
+                self.assertTrue(np.isfinite(history[0]["val_loss"]))
+
     def test_train_bc_caps_sneak_and_reports_skill_metrics(self):
         from mc_rl.imitation import train_bc
         from mc_rl.macros import NUM_MACROS

@@ -1392,7 +1392,7 @@ def train_bc(data, model=None, arch="cnn", epochs=20, batch_size=256, lr=3e-4, d
                 obs["pov"] = obs["pov"].clone()
                 obs["pov"][:, -1] = step_obs["pov"]
                 obs["mask"] = step_obs["mask"]
-            labels = torch.as_tensor(mb_labels, device=device)
+            labels = torch.as_tensor(mb_labels, dtype=torch.long, device=device)
             # 一般反事实标签权重上限为 1。破僵样本独立于普通大转的降权。
             sample_w = None
             if modified_aug.any():
@@ -1474,7 +1474,7 @@ def evaluate_bc(model, data, idx, device, batch_size=1024, frame_stack=None, pre
     loss_sum = 0.0
     for start in range(0, len(idx), batch_size):
         mb = idx[start:start + batch_size]
-        target = torch.as_tensor(data["labels"][mb], device=device)
+        target = torch.as_tensor(data["labels"][mb], dtype=torch.long, device=device)
         if use_gru and seq_chain is not None:
             obs, seq_valid = _gather_seq_obs(data, mb, max(2, int(seq_len)), seq_chain, fs, prev_chain, device,
                                              include_meta=include_meta)
