@@ -18,6 +18,8 @@ REQUIRED_FILES = [
     "submission.py",
     "weights/best.pt",
     "code/mc_rl/agents.py",
+    "code/mc_rl/copl_hunt.py",
+    "code/mc_rl/skill_gate.py",
     "code/mc_rl/ppo.py",
     "code/mc_rl/imitation.py",
     "code/mc_rl/expert.py",

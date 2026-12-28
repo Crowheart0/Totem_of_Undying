@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # v9 的 73 维输入、34 个动作与可选单帧视觉分支都需要随权重交付。
 CODE_FILES = [
-    "agents.py", "ppo.py", "imitation.py", "expert.py",
+    "agents.py", "copl_hunt.py", "skill_gate.py", "ppo.py", "imitation.py", "expert.py",
     "models.py", "features.py", "macros.py", "hunt_vision.py",
     "task_env.py", "privileged.py", "vec_env.py",
 ]
