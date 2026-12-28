@@ -38,6 +38,8 @@ class MacroAgent:
             raise ValueError(f"Unknown attack_chase style {attack_chase_style!r}")
         self.aim = None
         self.contact_branch = None
+        self.copl_hunt = None
+        self.skill_gate = None
         self.attack_chase_style = attack_chase_style
         self.task_index = TASK_INDEX[task]
         self.action_repeat = action_repeat
@@ -60,6 +62,42 @@ class MacroAgent:
         self.macros = []
         self._last_place = None
         self.safety_actions = 0
+        self._copl_hx = None
+        self._copl_steps_since_attack = 5
+        self._copl_active = False
+        self._copl_miss = 0
+        self._copl_burst = 0
+        self._copl_cooldown_until = 0
+        self.copl_steps = 0
+        self.gate_enter_count = 0
+        self.gate_stop_count = 0
+        self._last_gate_life = None
+        self._last_hurt_tick = -99999
+
+    def _can_copl_hunt(self, state, repeat):
+        return (
+            self.copl_hunt is not None
+            and int(repeat) == 1
+            and state["wooden_pickaxe"] >= 1
+            and state["wooden_sword"] >= 1
+            and state["meat"] < 1
+            and state["air"] >= 292
+            and state["sun"] > 0.35
+            and int(self.mem.ticks) < 10200
+            and state["sealed"] == 0
+            and self.mem.dig_anchor is None
+            and state["food"] > 6
+            and state["life"] >= 10
+        )
+
+    def _reset_copl_burst(self, cooldown_ticks=0):
+        self._copl_active = False
+        self._copl_hx = None
+        self._copl_steps_since_attack = 5
+        self._copl_miss = 0
+        self._copl_burst = 0
+        if cooldown_ticks > 0:
+            self._copl_cooldown_until = int(self.mem.ticks) + int(cooldown_ticks)
 
     def _action(self, override, observation, env):
         if callable(override):
@@ -71,6 +109,96 @@ class MacroAgent:
 
     def choose(self, observation, state):
         raise NotImplementedError
+
+    def _commit_copl_action(self, cam, bins, next_hx, state, observation, env):
+        from mc_rl.copl_hunt import build_stride_overrides
+        self._copl_hx = next_hx
+        actions = build_stride_overrides(
+            float(cam[0]), float(cam[1]),
+            int(bins[0]), int(bins[1]), int(bins[2]), int(bins[3]), int(bins[4]),
+            stride=2,
+        )
+        self._copl_steps_since_attack = 0 if int(bins[3]) else min(self._copl_steps_since_attack + 1, 20)
+        self._copl_active = True
+        self.copl_steps += 1
+        self.macros.append("copl_hunt")
+        self.pending = None
+        self.prev_state = state
+        self.mem.ticks += len(actions)
+        self.mem.decisions += 1
+        self.queue = actions[1:]
+        return self._action(actions[0], observation, env)
+
+    def _try_copl_hunt(self, observation, state, repeat, env):
+        """Clean 2-module neural hunting dispatch (main ActorCritic <-> COPLHuntPolicy + SkillGateNet)."""
+        if self.copl_hunt is None or int(repeat) != 1:
+            return None
+        from mc_rl.copl_hunt import extract_hunt_state_vec
+        dev = getattr(self, "device", "cpu")
+        pov = pov_array(observation, 64)
+
+        if self.skill_gate is not None:
+            from mc_rl.skill_gate import extract_gate_ctx
+            hm_denoised_t, summary_t, summary_np = self.copl_hunt.ground_step(pov, device=dev)
+            if self._copl_active:
+                self._copl_burst += 1
+                self._copl_miss = 0 if max(float(summary_np[0]), float(summary_np[4])) >= 0.20 else self._copl_miss + 1
+
+            cur_life = float(state.get("life", 20.0))
+            if self._last_gate_life is not None and cur_life < self._last_gate_life - 1e-3:
+                self._last_hurt_tick = int(self.mem.ticks)
+            self._last_gate_life = cur_life
+            recent_hurt = max(0.0, 1.0 - float(int(self.mem.ticks) - self._last_hurt_tick) / 240.0) if self._last_hurt_tick >= 0 else 0.0
+
+            gate_ctx_dim = int(getattr(self.skill_gate, "ctx_dim", 6))
+            ctx_np = extract_gate_ctx(
+                self._copl_active, self._copl_burst, self._copl_miss,
+                int(self.mem.ticks) < self._copl_cooldown_until,
+                cum_steps=self.copl_steps, recent_hurt=recent_hurt,
+                ctx_dim=gate_ctx_dim,
+            )
+            p_enter, p_stop = self.skill_gate.decide(vectorize(state, self.task_index, len(TASKS)), summary_np, ctx_np, device=dev)
+
+            run_copl = self._copl_active
+            if not run_copl and p_enter >= 0.50:
+                run_copl, self._copl_miss, self._copl_burst = True, 0, 0
+                self.gate_enter_count += 1
+            elif run_copl and p_stop >= 0.50:
+                run_copl = False
+                self._reset_copl_burst(cooldown_ticks=50)
+                self.gate_stop_count += 1
+
+            if not run_copl:
+                return None
+            cam, bins, next_hx = self.copl_hunt.policy_step_from_ground(
+                pov, extract_hunt_state_vec(state, self._copl_steps_since_attack),
+                hm_denoised_t, summary_t, hx=self._copl_hx if self._copl_active else None, device=dev,
+            )
+            return self._commit_copl_action(cam, bins, next_hx, state, observation, env)
+
+        # Fallback for legacy checkpoints without SkillGateNet
+        if not self._can_copl_hunt(state, repeat):
+            if self._copl_active:
+                self._reset_copl_burst(cooldown_ticks=0)
+            return None
+        if not self._copl_active and int(self.mem.ticks) < self._copl_cooldown_until:
+            return None
+        cam, bins, next_hx, hm_max = self.copl_hunt.act_step(
+            pov, extract_hunt_state_vec(state, self._copl_steps_since_attack),
+            hx=self._copl_hx if self._copl_active else None, device=dev,
+        )
+        det = max(float(hm_max[0]), float(hm_max[1]))
+        if not self._copl_active:
+            if det < 0.45:
+                return None
+            self._copl_miss = self._copl_burst = 0
+        else:
+            self._copl_burst += 1
+            self._copl_miss = 0 if det >= 0.20 else self._copl_miss + 1
+            if self._copl_miss >= 18 or self._copl_burst >= 180:
+                self._reset_copl_burst(cooldown_ticks=24)
+                return None
+        return self._commit_copl_action(cam, bins, next_hx, state, observation, env)
 
     def _emit(self, steps, repeat):
         factor = max(1, TRAIN_REPEAT // max(1, int(repeat)))
@@ -111,6 +239,14 @@ class MacroAgent:
             macro = self.pending
             self.mem.observe(state, macro=macro)
             state = snapshot(observation, self.mem)
+        elif self._copl_active:
+            self.mem.observe(state)
+            state = snapshot(observation, self.mem)
+
+        copl_act = self._try_copl_hunt(observation, state, repeat, env)
+        if copl_act is not None:
+            return copl_act
+
         name = self.choose(observation, state)
         correction = None
         if self.contact_branch is not None:
@@ -163,9 +299,16 @@ class PolicyAgent(MacroAgent):
 
         torch.manual_seed(seed)  # 采样可复现
         super().__init__(task, pov_size=pov_size, attack_chase_style=attack_chase_style)
-        branch = getattr(self.model, "hunt_branch", None)
-        if hasattr(branch, "locate") and hunt_locator is None:
-            self.contact_branch = branch
+        copl = getattr(self.model, "copl_hunt", None)
+        if copl is not None and hunt_locator is None:
+            self.copl_hunt = copl
+        else:
+            branch = getattr(self.model, "hunt_branch", None)
+            if hasattr(branch, "locate") and hunt_locator is None:
+                self.contact_branch = branch
+        sg = getattr(self.model, "skill_gate", None)
+        if sg is not None:
+            self.skill_gate = sg
         if hunt_tracking and hunt_locator is None:
             raise ValueError("hunt_tracking requires hunt_locator")
         if hunt_locator is not None:

@@ -14,7 +14,8 @@ release/
 .cache/
 runs/
 logs/
-weights/
+weights/*
+!weights/best.pt
 *.whl
 ASSIGNMENT_AUDIT.md
 LOCAL_TRAINING.md

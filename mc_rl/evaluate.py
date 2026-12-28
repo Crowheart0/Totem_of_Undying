@@ -100,7 +100,14 @@ def run_eval_episode(args):
                 frames.append(pov_array(observation, pov_size).copy())
                 entry = {k: state.get(k) for k in ("life", "food", "sun", "dy", "ticks", "log", "planks",
                                                    "stick", "crafting_table", "dirt", "meat", "hand", "pitch")}
-                entry.update(macro=agent.pending if agent is not None else "noop", reward=0.0, newly=[], score=0)
+                entry.update(
+                    macro=(
+                        agent.pending
+                        or ("copl_hunt" if getattr(agent, "_copl_active", False) else None)
+                    )
+                    if agent is not None else "noop",
+                    reward=0.0, newly=[], score=0,
+                )
                 trace.append(entry)
     finally:
         env.close()

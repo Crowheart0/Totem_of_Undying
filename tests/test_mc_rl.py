@@ -1857,7 +1857,161 @@ class LearningTest(unittest.TestCase):
         tracker.dig_anchor = (20.0, 64.0, 20.0)
         self.assertEqual(exp.act(st_sealed, None, mem, tracker), "sneak")
 
+    def test_copl_hunt_unified_checkpoint_and_policy_handoff(self):
+        import tempfile
+        from mc_rl.models import ActorCritic, save_checkpoint, load_checkpoint, attach_copl_hunt
+        from mc_rl.copl_hunt import COPLHuntPolicy, save_copl_checkpoint
+        from mc_rl.agents import PolicyAgent
+        from mc_rl.features import vector_size
+        from mc_rl.macros import NUM_MACROS
 
+        base = ActorCritic(vector_size(), NUM_MACROS, arch="cnn_v2", pov_size=64, coord_conv=True,
+                           hunt_branch=True, hunt_refined=True, hunt_centered=True)
+        copl = COPLHuntPolicy()
+        with tempfile.TemporaryDirectory() as td:
+            bp = os.path.join(td, "base.pt")
+            cp = os.path.join(td, "copl.pt")
+            up = os.path.join(td, "unified.pt")
+            save_checkpoint(bp, base)
+            save_copl_checkpoint(cp, copl)
+            attach_copl_hunt(bp, cp, up)
+            loaded, _ = load_checkpoint(up, device="cpu")
+        self.assertTrue(loaded.config().get("copl_hunt"))
+        agent = PolicyAgent(loaded, device="cpu", deterministic=True)
+        self.assertIsNotNone(agent.copl_hunt)
+        self.assertIsNone(agent.contact_branch)
+
+        class _Space:
+            def no_op(self):
+                return {"forward": 0, "back": 0, "left": 0, "right": 0, "jump": 0, "sneak": 0, "sprint": 0,
+                        "attack": 0, "use": 0, "equip": "none", "craft": "none", "nearbyCraft": "none",
+                        "nearbySmelt": "none", "place": "none", "camera": np.zeros(2, dtype=np.float32)}
+
+        class _Env:
+            action_space = _Space()
+            action_repeat = 1
+
+        def _obs(hand="air", pickaxe=0, sword=0, meat=0, sun=1.0, air=300):
+            return {
+                "pov": np.zeros((64, 64, 3), dtype=np.uint8),
+                "inventory": {"wooden_pickaxe": pickaxe, "wooden_sword": sword, "beef": meat},
+                "equipped_items": {"mainhand": {"type": hand}},
+                "life_stats": {"life": 20.0, "food": 20.0, "air": float(air), "oxygen": float(air)},
+                "location_stats": {"xpos": 0.0, "ypos": 64.0, "zpos": 0.0, "pitch": 0.0, "yaw": 0.0,
+                                   "light_level": 15.0, "sky_light_level": 15.0, "sun_brightness": float(sun),
+                                   "can_see_sky": True},
+            }
+
+        env = _Env()
+        agent(_obs(), env)
+        self.assertEqual(agent.copl_steps, 0)
+        self.assertNotEqual(agent.macros[-1], "copl_hunt")
+        # Force deterministic heatmap probabilities to test neural sighting gate cleanly
+        orig_act = agent.copl_hunt.act_step
+        prob_box = [0.05]
+
+        def _mock_act(pov, vec, hx=None, device="cpu"):
+            cam, bins, nhx, hm = orig_act(pov, vec, hx=hx, device=device)
+            hm = np.array([prob_box[0], 0.0, 0.0], dtype=np.float32)
+            return cam, bins, nhx, hm
+
+        agent.copl_hunt.act_step = _mock_act
+        # Armed in daylight, NO animal detected (prob=0.05) -> stays on ActorCritic (zero drift!)
+        agent.queue.clear()
+        agent(_obs(hand="wooden_sword", pickaxe=1, sword=1, meat=0, sun=0.9), env)
+        self.assertNotEqual(agent.macros[-1], "copl_hunt")
+        self.assertEqual(agent.copl_steps, 0)
+        # Animal detected by COPLHeatmapNet (prob=0.80) -> enters COPL 2-tick stride
+        prob_box[0] = 0.80
+        agent.queue.clear()
+        agent(_obs(hand="wooden_sword", pickaxe=1, sword=1, meat=0, sun=0.9), env)
+        self.assertEqual(agent.macros[-1], "copl_hunt")
+        self.assertEqual(agent.copl_steps, 1)
+        self.assertEqual(len(agent.queue), 1)
+        agent(_obs(hand="wooden_sword", pickaxe=1, sword=1, meat=0, sun=0.9), env)
+        # Picks up meat -> hands cleanly back to ActorCritic
+        agent(_obs(hand="wooden_sword", pickaxe=1, sword=1, meat=2, sun=0.9), env)
+        self.assertNotEqual(agent.macros[-1], "copl_hunt")
+        self.assertFalse(agent._copl_active)
+        # Approaches dusk (ticks>=10200) -> hands cleanly back to ActorCritic
+        agent.queue.clear()
+        agent.mem.ticks = 10200
+        agent(_obs(hand="wooden_sword", pickaxe=1, sword=1, meat=0, sun=0.6), env)
+        self.assertNotEqual(agent.macros[-1], "copl_hunt")
+        self.assertFalse(agent._copl_active)
+
+    def test_skill_gate_unified_checkpoint_and_handoff(self):
+        import tempfile
+        from mc_rl.agents import PolicyAgent
+        from mc_rl.copl_hunt import COPLHuntPolicy, save_copl_checkpoint
+        from mc_rl.features import vector_size
+        from mc_rl.macros import NUM_MACROS
+        from mc_rl.models import (
+            ActorCritic,
+            attach_copl_hunt,
+            attach_skill_gate,
+            load_checkpoint,
+            save_checkpoint,
+        )
+        from mc_rl.skill_gate import SkillGateNet, save_skill_gate_checkpoint
+
+        base = ActorCritic(
+            vector_size(), NUM_MACROS, arch="cnn_v2", pov_size=64, coord_conv=True,
+            hunt_branch=True, hunt_refined=True, hunt_centered=True,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            bp = os.path.join(td, "base.pt")
+            hp = os.path.join(td, "hunt.pt")
+            gp = os.path.join(td, "gate.pt")
+            u1 = os.path.join(td, "u1.pt")
+            u2 = os.path.join(td, "u2.pt")
+            save_checkpoint(bp, base)
+            save_copl_checkpoint(hp, COPLHuntPolicy())
+            save_skill_gate_checkpoint(gp, SkillGateNet(ctx_dim=10))
+            attach_copl_hunt(bp, hp, u1)
+            attach_skill_gate(u1, gp, u2)
+            loaded, _ = load_checkpoint(u2, device="cpu")
+        self.assertTrue(loaded.config().get("copl_hunt"))
+        self.assertTrue(loaded.config().get("skill_gate"))
+        self.assertEqual(loaded.config().get("skill_gate_ctx_dim"), 10)
+
+        agent = PolicyAgent(loaded, device="cpu", deterministic=True)
+        self.assertIsNotNone(agent.copl_hunt)
+        self.assertIsNotNone(agent.skill_gate)
+
+        class _Space:
+            def no_op(self):
+                return {"forward": 0, "back": 0, "left": 0, "right": 0, "jump": 0, "sneak": 0, "sprint": 0,
+                        "attack": 0, "use": 0, "equip": "none", "craft": "none", "nearbyCraft": "none",
+                        "nearbySmelt": "none", "place": "none", "camera": np.zeros(2, dtype=np.float32)}
+
+        class _Env:
+            action_space = _Space()
+            action_repeat = 1
+
+        obs = {
+            "pov": np.zeros((64, 64, 3), dtype=np.uint8),
+            "inventory": {"log": 0, "planks": 0, "wooden_pickaxe": 1, "wooden_sword": 1},
+            "equipped_items": {"mainhand": {"type": "wooden_sword"}},
+            "life_stats": {"life": 20.0, "food": 20.0, "air": 300.0, "oxygen": 300.0},
+            "location_stats": {"xpos": 0.0, "ypos": 64.0, "zpos": 0.0, "pitch": 0.0, "yaw": 0.0,
+                               "light_level": 15.0, "sky_light_level": 15.0, "sun_brightness": 1.0,
+                               "can_see_sky": True},
+        }
+        env = _Env()
+        agent.skill_gate.decide = lambda *a, **kw: (0.10, 0.90)
+        agent(obs, env)
+        self.assertNotEqual(agent.macros[-1], "copl_hunt")
+        agent.queue.clear()
+        agent.skill_gate.decide = lambda *a, **kw: (0.95, 0.05)
+        agent(obs, env)
+        self.assertEqual(agent.macros[-1], "copl_hunt")
+        self.assertEqual(agent.gate_enter_count, 1)
+        agent.queue.clear()
+        agent.skill_gate.decide = lambda *a, **kw: (0.05, 0.95)
+        agent(obs, env)
+        self.assertNotEqual(agent.macros[-1], "copl_hunt")
+        self.assertEqual(agent.gate_stop_count, 1)
 
 if __name__ == "__main__":
     unittest.main()

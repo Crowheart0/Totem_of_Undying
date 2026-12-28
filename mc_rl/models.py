@@ -326,7 +326,7 @@ class ActorCritic(nn.Module):
     def __init__(self, vec_dim, num_actions, arch="cnn", hidden=256, vec_hidden=128, pov_size=64,
                  frame_stack=1, coord_conv=False, frame_stack_meta=True, gru_hidden=0, hunt_branch=False,
                  hunt_refined=False, hunt_centered=False, meal_branch=False, hunt_follow=False,
-                 hunt_recovery=False):
+                 hunt_recovery=False, copl_hunt=False, skill_gate=False, skill_gate_ctx_dim=None):
         super().__init__()
         self.arch = arch
         self.vec_dim = vec_dim
@@ -400,6 +400,17 @@ class ActorCritic(nn.Module):
         if meal_branch and not hunt_centered:
             raise ValueError("meal_branch requires the H4E base")
         self.meal_branch = MealBranch(num_actions) if meal_branch else None
+        if copl_hunt:
+            from mc_rl.copl_hunt import COPLHuntPolicy
+            self.copl_hunt = COPLHuntPolicy()
+        else:
+            self.copl_hunt = None
+        if skill_gate:
+            from mc_rl.skill_gate import GATE_CTX_DIM, SkillGateNet
+            self.skill_gate = SkillGateNet(ctx_dim=GATE_CTX_DIM if skill_gate_ctx_dim is None else int(skill_gate_ctx_dim))
+        else:
+            self.skill_gate = None
+
 
     def init_hidden(self, batch_size, device=None):
         if self.gru_hidden <= 0:
@@ -523,6 +534,13 @@ class ActorCritic(nn.Module):
             cfg["hunt_follow"] = True
             if self.hunt_branch.escape is not None:
                 cfg["hunt_recovery"] = True
+        if self.copl_hunt is not None:
+            cfg["copl_hunt"] = True
+        if self.skill_gate is not None:
+            from mc_rl.skill_gate import GATE_CTX_DIM
+            cfg["skill_gate"] = True
+            if self.skill_gate.ctx_dim != GATE_CTX_DIM:
+                cfg["skill_gate_ctx_dim"] = self.skill_gate.ctx_dim
         return cfg
 
 
@@ -568,6 +586,13 @@ def load_checkpoint(path, device="cpu", upgrade=False, target_frame_stack=None, 
             raise ValueError("Expected a state-dict checkpoint, not a TorchScript archive")
     data = torch.load(path, map_location=device, weights_only=True)
     config = dict(data["config"])
+    if config.get("skill_gate") and "skill_gate_ctx_dim" not in config:
+        sg_w = data["state_dict"].get("skill_gate.encoder.0.weight")
+        if sg_w is not None:
+            from mc_rl.skill_gate import GATE_SUMMARY_DIM, GATE_VEC_DIM
+            inferred_ctx = int(sg_w.shape[0]) - GATE_VEC_DIM - GATE_SUMMARY_DIM
+            if inferred_ctx > 0:
+                config["skill_gate_ctx_dim"] = inferred_ctx
     model = ActorCritic(**config).to(device)
     model.load_state_dict(data["state_dict"])
     if not upgrade:
@@ -623,3 +648,55 @@ def load_checkpoint(path, device="cpu", upgrade=False, target_frame_stack=None, 
         state["gru_proj.bias"].zero_()
     new.load_state_dict(state)
     return new, data.get("extra", {})
+
+
+def attach_copl_hunt(base_ckpt_path, copl_ckpt_path, out_path):
+    """Merge an ActorCritic survival checkpoint with a COPLHuntPolicy into one unified best.pt."""
+    base_model, base_extra = load_checkpoint(base_ckpt_path, device="cpu")
+    copl_data = torch.load(copl_ckpt_path, map_location="cpu", weights_only=True)
+    cfg = dict(base_model.config())
+    cfg["copl_hunt"] = True
+    unified = ActorCritic(**cfg).to("cpu")
+    sd = unified.state_dict()
+    for k, v in base_model.state_dict().items():
+        if k in sd and sd[k].shape == v.shape:
+            sd[k] = v.clone()
+    for k, v in copl_data["state_dict"].items():
+        full_k = f"copl_hunt.{k}"
+        if full_k not in sd:
+            raise ValueError(f"Unexpected COPL key {full_k}")
+        sd[full_k] = v.clone()
+    unified.load_state_dict(sd)
+    extra = dict(base_extra or {})
+    extra["copl_hunt_source"] = str(copl_ckpt_path)
+    extra["copl_hunt_extra"] = copl_data.get("extra", {})
+    save_checkpoint(out_path, unified, extra=extra)
+    return unified, extra
+
+
+def attach_skill_gate(base_ckpt_path, gate_ckpt_path, out_path):
+    """Merge an ActorCritic(+COPLHunt) checkpoint with a SkillGateNet into one unified .pt."""
+    base_model, base_extra = load_checkpoint(base_ckpt_path, device="cpu")
+    gate_data = torch.load(gate_ckpt_path, map_location="cpu", weights_only=True)
+    cfg = dict(base_model.config())
+    cfg["skill_gate"] = True
+    gate_cfg = gate_data.get("config") or {}
+    if "ctx_dim" in gate_cfg:
+        cfg["skill_gate_ctx_dim"] = int(gate_cfg["ctx_dim"])
+    unified = ActorCritic(**cfg).to("cpu")
+    sd = unified.state_dict()
+    for k, v in base_model.state_dict().items():
+        if k in sd and sd[k].shape == v.shape:
+            sd[k] = v.clone()
+    for k, v in gate_data["state_dict"].items():
+        full_k = f"skill_gate.{k}"
+        if full_k not in sd:
+            raise ValueError(f"Unexpected SkillGateNet key {full_k}")
+        sd[full_k] = v.clone()
+    unified.load_state_dict(sd)
+    extra = dict(base_extra or {})
+    extra["skill_gate_source"] = str(gate_ckpt_path)
+    extra["skill_gate_extra"] = gate_data.get("extra", {})
+    save_checkpoint(out_path, unified, extra=extra)
+    return unified, extra
+
